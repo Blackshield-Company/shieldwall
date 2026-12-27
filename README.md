@@ -8,7 +8,7 @@ This MVP is Python 3 (stdlib only), not the Rust binary sketched in DESIGN.md. I
 
 Author: synthalorian  
 Contact: synthalorian@gmail.com  
-License: Apache-2.0
+License: Apache-2.0. The Blackshield knight art and logo in `web/img` are not covered by it and remain the property of Blackshield Company LLC ([details](web/img/LICENSE.md)).
 
 The meter is **plate coverage, not a security guarantee**.
 
@@ -69,7 +69,7 @@ python3 -m unittest discover -s tests -v
 
 Live: https://shieldwall-web.pages.dev
 
-`web/` is a static, browser-only version: paste firewall, `ss`, SSH log, pending-update and config/compose output and get the same five plates plus a fix-it checklist. The rules are a JavaScript port of the Python collectors (`web/src/rules.js`), with a parity test that runs the same inputs through both. Nothing leaves the browser: there is no backend, and the page's Content-Security-Policy sets `connect-src 'none'`. Fonts are bundled.
+`web/` is a static, browser-only version: paste firewall, `ss`, SSH log, pending-update and config/compose output and get a list of what to fix. It checks the same five areas with its own rules (`web/src/rules.js`), which say "couldn't tell" when they can't read the input. Nothing leaves the browser: there is no backend, and the page's Content-Security-Policy sets `connect-src 'none'`. Fonts are bundled.
 
 ```
 cd web
