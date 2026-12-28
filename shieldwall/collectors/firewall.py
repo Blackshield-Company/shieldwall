@@ -1,4 +1,5 @@
 import re
+from dataclasses import dataclass
 
 from shieldwall.commands import (
     FIREWALLD_LIST_ARGV,
@@ -10,26 +11,90 @@ from shieldwall.commands import (
 from shieldwall.model import Plate, unknown_plate
 from shieldwall.runner import access_denied
 
-_NFT_INPUT = re.compile(
-    r"hook\s+input\b[^}]*?policy\s+(accept|drop|reject)",
-    re.IGNORECASE,
+_NFT_TABLE = re.compile(r"\btable\s+(?:(ip6?|inet|arp|bridge|netdev)\s+)?(\S+)\s*\{")
+_NFT_CHAIN = re.compile(r"\bchain\s+(\S+)\s*\{")
+_NFT_HOOK = re.compile(r"\btype\s+filter\s+hook\s+input\b")
+_NFT_POLICY = re.compile(r"\bpolicy\s+(accept|drop)\b")
+_NFT_BRACE = re.compile(r"[{}]")
+# A rule with no conditions decides for every packet that got that far.
+_NFT_CATCH_ALL = re.compile(
+    r"(?:(?:counter(?: packets \d+ bytes \d+)?"
+    r"|log(?: prefix \"[^\"]*\")?(?: level \w+)?(?: flags [\w ,]+)?)\s+){0,3}"
+    r"(accept|drop|reject)(?: with [\w -]+)?(?: comment \"[^\"]*\")?"
 )
 _UFW_STATUS = re.compile(r"Status:\s*(active|inactive)", re.IGNORECASE)
 _UFW_DEFAULT = re.compile(r"Default:\s*([A-Za-z]+)\s*\(incoming\)", re.IGNORECASE)
 _FWD_TARGET = re.compile(r"^\s*target:\s*(\S+)\s*$", re.IGNORECASE | re.MULTILINE)
 
 
+@dataclass
+class NftChain:
+    family: str
+    table: str
+    name: str
+    verdict: str
+
+
+def _nft_blocks(text: str, opening: re.Pattern) -> list[tuple[re.Match, str]]:
+    """Each block the pattern opens, with the text between its braces."""
+    found = []
+    start = opening.search(text)
+    while start:
+        depth = 1
+        end = close = len(text)
+        for brace in _NFT_BRACE.finditer(text, start.end()):
+            depth += 1 if brace.group() == "{" else -1
+            if depth == 0:
+                close, end = brace.span()
+                break
+        found.append((start, text[start.end() : close]))
+        start = opening.search(text, end)
+    return found
+
+
+def _nft_verdict(body: str) -> str:
+    """What an input chain does with a packet that no specific rule picked up."""
+    for raw in re.split(r"[\n;]", body):
+        rule = _NFT_CATCH_ALL.fullmatch(raw.split("#", 1)[0].strip())
+        if rule:
+            return rule.group(1)
+    policy = _NFT_POLICY.search(body)
+    return policy.group(1) if policy else "accept"
+
+
+def nft_input_chains(text: str) -> list[NftChain]:
+    found: list[NftChain] = []
+    for table, body in _nft_blocks(text, _NFT_TABLE):
+        family = table.group(1) or "ip"
+        if family not in ("ip", "ip6", "inet"):
+            continue
+        for chain, rules in _nft_blocks(body, _NFT_CHAIN):
+            if _NFT_HOOK.search(rules):
+                found.append(NftChain(family, table.group(2), chain.group(1), _nft_verdict(rules)))
+    return found
+
+
 def parse_nft_ruleset(text: str) -> dict | None:
-    policies = [item.lower() for item in _NFT_INPUT.findall(text)]
-    if not policies:
+    chains = nft_input_chains(text)
+    if not chains:
         return None
-    if all(item in ("drop", "reject") for item in policies):
-        status = "intact"
-        policy = policies[0]
+    # A drop in any input chain is final, so one dropping chain covers its family.
+    closed = [chain for chain in chains if chain.verdict != "accept"]
+    v4 = any(chain.family in ("ip", "inet") for chain in closed)
+    v6 = any(chain.family in ("ip6", "inet") for chain in closed)
+    if v4 and v6:
+        status, policy = "intact", closed[0].verdict
+    elif v4 or v6:
+        status, policy = "scored", "v4 only" if v4 else "v6 only"
     else:
-        status = "scored"
-        policy = "accept" if "accept" in policies else policies[0]
-    return {"backend": "nft", "status": status, "policy": policy, "policies": policies}
+        status, policy = "scored", "accept"
+    return {
+        "backend": "nft",
+        "status": status,
+        "policy": policy,
+        "chains": [f"{chain.family} {chain.name}: {chain.verdict}" for chain in chains],
+        "firewalld": any(chain.table == "firewalld" for chain in chains),
+    }
 
 
 def parse_firewalld_state(text: str) -> str | None:
@@ -71,20 +136,25 @@ def _nft_plate(info: dict) -> Plate:
         detail=f"{policy} in",
         evidence=[
             f"nft input policy {policy}",
-            "policies: " + ", ".join(info["policies"]),
+            "chains: " + ", ".join(info["chains"]),
         ],
+    )
+
+
+def _policy_unknown(headline: str, tool: str, reason: str) -> Plate:
+    return Plate(
+        name="firewall",
+        status="unknown",
+        headline=headline,
+        detail="policy unknown",
+        evidence=[tool, reason],
+        error=f"{tool}, {reason}",
     )
 
 
 def _firewalld_plate(policy: str | None) -> Plate:
     if policy is None:
-        return Plate(
-            name="firewall",
-            status="scored",
-            headline="fwd running",
-            detail="policy unknown",
-            evidence=["firewalld running", "default policy not read"],
-        )
+        return _policy_unknown("fwd running", "firewalld running", "default policy not read")
     norm = policy.lower().strip("%")
     if norm in ("drop", "reject", "default"):
         shown = "drop" if norm == "drop" else "reject"
@@ -103,13 +173,7 @@ def _firewalld_plate(policy: str | None) -> Plate:
             detail="accept in",
             evidence=["firewalld running", "target accept"],
         )
-    return Plate(
-        name="firewall",
-        status="scored",
-        headline="fwd running",
-        detail="policy unknown",
-        evidence=["firewalld running", f"target {norm}"],
-    )
+    return _policy_unknown("fwd running", "firewalld running", f"target {norm}")
 
 
 def _ufw_plate(policy: str | None) -> Plate:
@@ -129,19 +193,14 @@ def _ufw_plate(policy: str | None) -> Plate:
             detail="allow in",
             evidence=["ufw active", "default incoming allow"],
         )
-    return Plate(
-        name="firewall",
-        status="scored",
-        headline="ufw active",
-        detail="policy unknown",
-        evidence=["ufw active", "default policy not read"],
-    )
+    return _policy_unknown("ufw active", "ufw active", "default policy not read")
 
 
 def collect_firewall(runner) -> Plate:
     errors: list[str] = []
     saw_tool = False
     disabled: list[str] = []
+    firewalld_rules = None
 
     nft = runner.run(NFT_ARGV)
     if not nft.not_found:
@@ -152,9 +211,14 @@ def collect_firewall(runner) -> Plate:
             errors.append("nft: permission denied")
         elif nft.returncode == 0:
             info = parse_nft_ruleset(nft.stdout)
-            if info is not None:
+            if info is None:
+                disabled.append("nft has no input policy")
+            elif not info["firewalld"]:
                 return _nft_plate(info)
-            disabled.append("nft has no input policy")
+            else:
+                # firewalld ends its chain in a reject even when the zone accepts everything,
+                # so the zone's own target has the last word.
+                firewalld_rules = info
         else:
             errors.append(f"nft exited {nft.returncode}")
 
@@ -183,6 +247,9 @@ def collect_firewall(runner) -> Plate:
                 disabled.append("firewalld not running")
             else:
                 errors.append("firewall-cmd state unreadable")
+
+    if firewalld_rules is not None:
+        return _nft_plate(firewalld_rules)
 
     ufw = runner.run(UFW_STATUS_ARGV)
     if not ufw.not_found:

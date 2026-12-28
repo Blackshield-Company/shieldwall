@@ -1,5 +1,6 @@
+import ipaddress
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from shieldwall.commands import SS_ARGV
@@ -15,6 +16,18 @@ PROC_PATHS = {
 }
 
 _PROCESS = re.compile(r'\(\("([^"]+)"')
+_ADDRESS = re.compile(r"(?:\[([^\]]*)\]|([^\[\]%]*))(?:%[^:\]]+)?:(\d+)")
+_HEADER = re.compile(r"Netid\s+State|State\s+Recv-Q", re.IGNORECASE)
+_CONNECTION_STATES = {
+    "CLOSE-WAIT",
+    "ESTAB",
+    "FIN-WAIT-1",
+    "FIN-WAIT-2",
+    "LAST-ACK",
+    "SYN-RECV",
+    "SYN-SENT",
+    "TIME-WAIT",
+}
 
 
 @dataclass
@@ -25,50 +38,69 @@ class Listener:
     process: str = ""
 
 
+@dataclass
+class SocketTable:
+    """What the ss output held, and what in it could not be read."""
+
+    listeners: list[Listener] = field(default_factory=list)
+    unread: int = 0
+    recognised: bool = False
+    connections: bool = False
+
+
 def split_addr(local: str) -> tuple[str, int]:
-    if local.startswith("["):
-        host, _, port = local[1:].rpartition("]:")
-        return host, int(port)
-    if "% " in local:
-        local = local.split("%", 1)[0]
-    host, sep, port = local.rpartition(":")
-    if not sep:
+    match = _ADDRESS.fullmatch(local)
+    if not match:
         raise ValueError(f"bad address: {local}")
-    if "%" in host:
-        host = host.split("%", 1)[0]
-    return host, int(port)
+    host = match.group(1) if match.group(1) is not None else match.group(2)
+    return host.split("%", 1)[0], int(match.group(3))
+
+
+def is_local(host: str) -> bool:
+    """True for an address that only this machine can reach."""
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return host == "localhost"
+    mapped = getattr(address, "ipv4_mapped", None)
+    return (mapped or address).is_loopback
+
+
+def read_ss(text: str) -> SocketTable:
+    table = SocketTable()
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if _HEADER.match(line):
+            table.recognised = True
+            continue
+        parts = line.split()
+        if parts[0] in ("LISTEN", "UNCONN"):  # ss leaves out Netid when asked for one protocol
+            parts.insert(0, "tcp" if parts[0] == "LISTEN" else "udp")
+        if parts[0] in _CONNECTION_STATES:
+            table.connections = True
+            continue
+        proto = parts[0].lower()[:3]
+        if proto not in ("tcp", "udp") or len(parts) < 2 or parts[1].isdigit():
+            continue  # a number in second place is netstat's layout
+        table.recognised = True
+        if parts[1] != ("LISTEN" if proto == "tcp" else "UNCONN"):
+            table.connections = True
+            continue
+        try:
+            host, port = split_addr(parts[4] if len(parts) > 4 else "")
+        except ValueError:
+            table.unread += 1
+            continue
+        match = _PROCESS.search(line)
+        process = match.group(1) if match else ""
+        table.listeners.append(Listener(proto=proto, port=port, bind=host, process=process))
+    return table
 
 
 def parse_ss(text: str) -> list[Listener]:
-    found: list[Listener] = []
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line or line.lower().startswith("netid"):
-            continue
-        parts = line.split()
-        if len(parts) < 5:
-            continue
-        proto_raw = parts[0].lower()
-        state = parts[1].upper()
-        if proto_raw.startswith("tcp"):
-            proto = "tcp"
-            if state != "LISTEN":
-                continue
-        elif proto_raw.startswith("udp"):
-            proto = "udp"
-        else:
-            continue
-        try:
-            host, port = split_addr(parts[4])
-        except ValueError:
-            continue
-        process = ""
-        if len(parts) > 5:
-            match = _PROCESS.search(" ".join(parts[5:]))
-            if match:
-                process = match.group(1)
-        found.append(Listener(proto=proto, port=port, bind=host, process=process))
-    return found
+    return read_ss(text).listeners
 
 
 def decode_proc_ip(hexip: str) -> str:
@@ -79,8 +111,6 @@ def decode_proc_ip(hexip: str) -> str:
         chunks = []
         for index in range(0, 32, 8):
             chunks.append(bytes.fromhex(hexip[index : index + 8])[::-1])
-        import ipaddress
-
         return str(ipaddress.IPv6Address(b"".join(chunks)))
     raise ValueError(f"bad proc address: {hexip}")
 
@@ -125,10 +155,10 @@ def read_proc_files() -> dict[str, str | None]:
 
 
 def dedupe_listeners(listeners: list[Listener]) -> list[Listener]:
-    order: list[tuple[str, int]] = []
-    by_key: dict[tuple[str, int], Listener] = {}
+    order: list[tuple[str, int, bool]] = []
+    by_key: dict[tuple[str, int, bool], Listener] = {}
     for item in listeners:
-        key = (item.proto, item.port)
+        key = (item.proto, item.port, is_local(item.bind))
         if key not in by_key:
             by_key[key] = item
             order.append(key)
@@ -137,26 +167,41 @@ def dedupe_listeners(listeners: list[Listener]) -> list[Listener]:
     return [by_key[key] for key in order]
 
 
-def plate_from_listeners(listeners: list[Listener], allowlist: Allowlist, source: str) -> Plate:
+def plate_from_listeners(
+    listeners: list[Listener], allowlist: Allowlist, source: str, unread: int = 0
+) -> Plate:
     unique = dedupe_listeners(listeners)
-    unexpected = [item for item in unique if not allowlist.allows(item.proto, item.port)]
+    local = [item for item in unique if is_local(item.bind)]
+    exposed = [item for item in unique if not is_local(item.bind)]
+    unexpected = [item for item in exposed if not allowlist.allows(item.proto, item.port)]
+    allowed = [item for item in exposed if allowlist.allows(item.proto, item.port)]
+    error = None
     if unexpected:
         status = "broken"
         detail = f":{unexpected[0].port} ?"
-    elif unique:
+    elif unread:
+        status = "unknown"
+        detail = "unreadable"
+        error = f"unreadable lines in {source} output: {unread}"
+    elif exposed:
         status = "intact"
-        proc = unique[0].process or "ok"
-        detail = f":{unique[0].port} {proc}"
+        proc = exposed[0].process or "ok"
+        detail = f":{exposed[0].port} {proc}"
+    elif local:
+        status = "intact"
+        detail = "local only"
     else:
         status = "intact"
         detail = "none"
     evidence: list[str] = []
-    if not allowlist.configured and unique:
-        evidence.append("no allowlist configured; every listener is unexpected")
-    for item in unique:
-        flag = "allow" if allowlist.allows(item.proto, item.port) else "not in allowlist"
-        proc = item.process or "-"
-        evidence.append(f"{item.proto} :{item.port} {item.bind} {proc} {flag}")
+    if not allowlist.configured and exposed:
+        evidence.append("no allowlist configured; every open port is unexpected")
+    for group, flag in ((unexpected, "not in allowlist"), (allowed, "allow"), (local, "this machine only")):
+        for item in group:
+            proc = item.process or "-"
+            evidence.append(f"{item.proto} :{item.port} {item.bind} {proc} {flag}")
+    if unread:
+        evidence.append(f"unreadable lines: {unread}")
     if not unique:
         evidence.append(f"no listening sockets ({source})")
     evidence.append(f"source: {source}")
@@ -166,6 +211,7 @@ def plate_from_listeners(listeners: list[Listener], allowlist: Allowlist, source
         headline=f"{len(unique)} listen",
         detail=detail,
         evidence=evidence,
+        error=error,
     )
 
 
@@ -180,7 +226,12 @@ def collect_ports(runner, allowlist: Allowlist | None = None, proc_reader=None) 
     elif access_denied(ss) and not (ss.stdout or "").strip():
         ss_error = "ss: permission denied"
     elif ss.returncode == 0:
-        return plate_from_listeners(parse_ss(ss.stdout), allowlist, "ss")
+        table = read_ss(ss.stdout)
+        if table.listeners or table.unread:
+            return plate_from_listeners(table.listeners, allowlist, "ss", table.unread)
+        if not ss.stdout.strip() or (table.recognised and not table.connections):
+            return plate_from_listeners([], allowlist, "ss")
+        ss_error = "ss output not recognised"
     elif ss.returncode is not None:
         ss_error = f"ss exited {ss.returncode}"
     else:

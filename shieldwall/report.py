@@ -7,7 +7,15 @@ from shieldwall.collectors.ssh import collect_ssh
 from shieldwall.collectors.updates import collect_updates
 from shieldwall.config import allowlist_from_config, secrets_path, ssh_settings
 from shieldwall.meter import armor_meter
-from shieldwall.model import Report
+from shieldwall.model import Plate, Report, unknown_plate
+
+
+def _ports_plate(runner, config: dict, proc_reader) -> Plate:
+    try:
+        allowlist = allowlist_from_config(config)
+    except (TypeError, ValueError) as exc:
+        return unknown_plate("ports", f"allowlist not readable: {exc}", "bad allowlist")
+    return collect_ports(runner, allowlist, proc_reader=proc_reader)
 
 
 def collect_report(
@@ -26,7 +34,7 @@ def collect_report(
     last_n, fail_broken = ssh_settings(config)
     plates = [
         collect_firewall(runner),
-        collect_ports(runner, allowlist_from_config(config), proc_reader=proc_reader),
+        _ports_plate(runner, config, proc_reader),
         collect_ssh(runner, last_n=last_n, fail_broken=fail_broken, log_reader=log_reader),
         collect_updates(runner),
         collect_secrets(runner, secrets_path(config), which=which),

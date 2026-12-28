@@ -1,4 +1,5 @@
 import re
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -6,16 +7,24 @@ from shieldwall.commands import AUTH_LOG_PATHS, JOURNAL_UNITS, journal_argv
 from shieldwall.model import Plate, unknown_plate
 from shieldwall.runner import access_denied
 
-_ACCEPTED = re.compile(
-    r"Accepted\s+\S+\s+for\s+(?:invalid user\s+)?\S+\s+from\s+(?P<addr>\S+)\s+port\s+\d+",
-    re.IGNORECASE,
+# A login name can be empty or hold spaces, so the last "from" on the line is the address.
+_FAILED = re.compile(r"\bFailed \S+ for .*\bfrom (?P<addr>\S+) port \d+", re.IGNORECASE)
+_ACCEPTED = re.compile(r"\bAccepted \S+ for .*\bfrom (?P<addr>\S+) port \d+", re.IGNORECASE)
+_INVALID = re.compile(r"\bInvalid user .*\bfrom (?P<addr>\S+)", re.IGNORECASE)
+_PAM = re.compile(
+    r"\(sshd:auth\): authentication failure;.*\brhost=(?P<addr>\S+)", re.IGNORECASE
 )
-_FAILED = re.compile(
-    r"Failed\s+\S+\s+for\s+(?:invalid user\s+)?\S+\s+from\s+(?P<addr>\S+)\s+port\s+\d+",
-    re.IGNORECASE,
+_KINDS = (
+    (_FAILED, "failed"),
+    (_ACCEPTED, "accepted"),
+    (_INVALID, "invalid"),
+    (_PAM, "pam"),
 )
-_INVALID = re.compile(r"Invalid user\s+\S+\s+from\s+(?P<addr>\S+)", re.IGNORECASE)
-_PAM = re.compile(r"authentication failure;.*rhost=(?P<addr>\S+)", re.IGNORECASE)
+_REPEATED = re.compile(r"message repeated (\d+) times: \[")
+_SSHD = re.compile(r"\bsshd(?:-\w+)?\[(\d+)\]")
+_SYSTEMD = re.compile(r"\bsystemd\[\d+\]: ")
+_MAX_LINE = 4000
+_MAX_REPEAT = 1000
 _ISO = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\S*)")
 _SYSLOG = re.compile(r"^([A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})")
 
@@ -27,48 +36,54 @@ class SSHEvent:
     when: str = ""
 
 
+def is_ssh_log(text: str) -> bool:
+    return any(_SSHD.search(line) or line.strip() == "-- No entries --" for line in text.splitlines())
+
+
+def _stamp(line: str) -> str:
+    match = _ISO.match(line) or _SYSLOG.match(line)
+    return match.group(1) if match else ""
+
+
 def parse_ssh_log(text: str) -> list[SSHEvent]:
-    events: list[SSHEvent] = []
+    found: list[tuple[str, tuple[str, str], int, str]] = []
+    counts: dict[tuple[str, str], Counter] = {}
     for raw in text.splitlines():
-        line = raw.strip()
-        if not line or line == "-- No entries --":
-            continue
-        kind = None
-        addr = None
-        for pattern, name in (
-            (_ACCEPTED, "accepted"),
-            (_FAILED, "failed"),
-            (_INVALID, "failed"),
-            (_PAM, "failed"),
-        ):
+        line = raw.strip()[:_MAX_LINE]
+        for pattern, kind in _KINDS:
             match = pattern.search(line)
             if match:
-                kind = name
-                addr = match.group("addr").rstrip(":")
                 break
-        if not kind or not addr:
+        else:
             continue
-        when = ""
-        iso = _ISO.match(line)
-        syslog = _SYSLOG.match(line)
-        if iso:
-            when = iso.group(1)
-        elif syslog:
-            when = syslog.group(1)
-        events.append(SSHEvent(kind=kind, address=addr, when=when))
+        repeated = _REPEATED.search(line)
+        times = min(int(repeated.group(1)), _MAX_REPEAT) if repeated else 1
+        process = _SSHD.search(line)
+        login = (process.group(1) if process else "", match.group("addr").rstrip(":"))
+        counts.setdefault(login, Counter())[kind] += times
+        found.append((kind, login, times, _stamp(line)))
+
+    # One try can log up to three lines. The "Invalid user" and PAM lines only count
+    # when that connection has no "Failed" line of its own.
+    events: list[SSHEvent] = []
+    for kind, login, times, when in found:
+        if kind in ("invalid", "pam"):
+            count = counts[login]
+            stronger = "pam" if count["pam"] > count["invalid"] else "invalid"
+            if count["failed"] or kind != stronger:
+                continue
+            kind = "failed"
+        events.extend(SSHEvent(kind=kind, address=login[1], when=when) for _ in range(times))
     return events
 
 
-def dedupe_events(events: list[SSHEvent]) -> list[SSHEvent]:
-    seen: set[tuple[str, str, str]] = set()
-    out: list[SSHEvent] = []
-    for event in events:
-        key = (event.when, event.kind, event.address)
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append(event)
-    return out
+def merge_logs(texts: list[str]) -> str:
+    """Join the logs of units that can be two names for one service, without counting twice."""
+    lines: list[str] = []
+    for text in texts:
+        seen = set(lines)
+        lines.extend(line for line in text.splitlines() if line not in seen)
+    return "\n".join(lines)
 
 
 def read_auth_file(path: str, max_bytes: int = 262144) -> str:
@@ -87,9 +102,10 @@ def read_auth_file(path: str, max_bytes: int = 262144) -> str:
 
 
 def ssh_plate(events: list[SSHEvent], last_n: int, fail_broken: int, source: str) -> Plate:
+    # Every login that was read counts. last_n only limits how many are listed.
     window = events[-last_n:] if last_n > 0 else events
-    accepted = sum(1 for event in window if event.kind == "accepted")
-    failed = sum(1 for event in window if event.kind == "failed")
+    accepted = sum(1 for event in events if event.kind == "accepted")
+    failed = sum(1 for event in events if event.kind == "failed")
     if failed >= fail_broken:
         status = "broken"
     elif failed > 0:
@@ -119,7 +135,7 @@ def ssh_plate(events: list[SSHEvent], last_n: int, fail_broken: int, source: str
 
 
 def collect_ssh(runner, last_n: int = 20, fail_broken: int = 10, log_reader=None) -> Plate:
-    events: list[SSHEvent] = []
+    logs: list[str] = []
     errors: list[str] = []
     readable = False
     journal_missing = False
@@ -133,21 +149,25 @@ def collect_ssh(runner, last_n: int = 20, fail_broken: int = 10, log_reader=None
         if result.timed_out:
             errors.append(f"journalctl {unit} timed out")
             continue
-        if access_denied(result):
+        text = result.stdout or ""
+        # A login name is up to the caller and can hold these words, so logins win over them.
+        if access_denied(result) and not parse_ssh_log(text):
             errors.append(f"journalctl {unit}: permission denied")
             continue
-        text = result.stdout or ""
         if result.returncode not in (0, None) and not text.strip():
             hint = (result.stderr or "").lower()
             if "no journal" in hint:
                 errors.append("no journal files")
             continue
-        parsed = parse_ssh_log(text)
-        if result.returncode == 0 or parsed:
+        # The unit's log can hold nothing but its starts and stops.
+        if text.strip() and not (is_ssh_log(text) or _SYSTEMD.search(text) or parse_ssh_log(text)):
+            errors.append(f"journalctl {unit}: no ssh lines in the output")
+            continue
+        if result.returncode == 0 or text.strip():
             readable = True
-        events.extend(parsed)
+        logs.append(text)
 
-    events = dedupe_events(events)
+    events = parse_ssh_log(merge_logs(logs))
     if events or (readable and not errors):
         return ssh_plate(events, last_n, fail_broken, "journal")
 
@@ -163,6 +183,9 @@ def collect_ssh(runner, last_n: int = 20, fail_broken: int = 10, log_reader=None
             continue
         except OSError as exc:
             file_error = str(exc)
+            continue
+        if not is_ssh_log(text):
+            file_error = f"no ssh lines in {path}"
             continue
         return ssh_plate(parse_ssh_log(text), last_n, fail_broken, path)
 

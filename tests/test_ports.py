@@ -3,13 +3,16 @@ import unittest
 from shieldwall.collectors.ports import (
     collect_ports,
     decode_proc_ip,
+    is_local,
     parse_proc_net,
     parse_ss,
     plate_from_listeners,
+    read_ss,
 )
 from shieldwall.commands import SS_ARGV
 from shieldwall.config import Allowlist, allowlist_from_config
-from tests.fakes import FakeRunner, canned
+from shieldwall.report import collect_report
+from tests.fakes import FakeRunner, canned, missing_log
 
 SS_TEXT = """
 tcp   LISTEN 0      128          0.0.0.0:22        0.0.0.0:*    users:(("sshd",pid=1,fd=3))
@@ -58,6 +61,28 @@ class PortParseTests(unittest.TestCase):
         self.assertEqual([item.port for item in udp], [53])
 
 
+    def test_ss_without_netid_and_with_scopes(self):
+        found = parse_ss(
+            'LISTEN 0 128 0.0.0.0:3306 0.0.0.0:* users:(("mysqld",pid=1,fd=3))\n'
+            'udp UNCONN 0 0 [fe80::1]%eth0:546 [::]:* users:(("dhclient",pid=1,fd=3))\n'
+        )
+        self.assertEqual(
+            [(item.proto, item.port, item.bind, item.process) for item in found],
+            [("tcp", 3306, "0.0.0.0", "mysqld"), ("udp", 546, "fe80::1", "dhclient")],
+        )
+
+    def test_ss_says_what_it_could_not_read(self):
+        self.assertEqual(read_ss("tcp LISTEN 0 128 0.0.0.0:mysql 0.0.0.0:*").unread, 1)
+        self.assertTrue(read_ss("tcp ESTAB 0 0 10.0.0.2:22 198.51.100.4:51000").connections)
+        self.assertFalse(read_ss("ss: command not found").recognised)
+
+    def test_local_addresses(self):
+        for host in ("127.0.0.1", "127.0.0.53", "::1", "::ffff:127.0.0.1", "::ffff:7f00:1"):
+            self.assertTrue(is_local(host), host)
+        for host in ("0.0.0.0", "*", "::", "172.17.0.1", "fe80::1"):
+            self.assertFalse(is_local(host), host)
+
+
 class PortAllowlistTests(unittest.TestCase):
     def test_unexpected_port_is_broken(self):
         allow = allowlist_from_config({"ports": {"allow": [22]}})
@@ -75,6 +100,43 @@ class PortAllowlistTests(unittest.TestCase):
         )
         plate = plate_from_listeners(parse_ss(SS_TEXT), allow, "ss")
         self.assertEqual(plate.status, "intact")
+
+    def test_local_listener_is_shown_but_not_flagged(self):
+        allow = allowlist_from_config({"ports": {"allow": [22]}})
+        local = "tcp LISTEN 0 244 127.0.0.1:5432 0.0.0.0:*\n"
+        plate = plate_from_listeners(parse_ss(local), allow, "ss")
+        self.assertEqual((plate.status, plate.detail), ("intact", "local only"))
+        self.assertIn("this machine only", plate.evidence[0])
+        both = parse_ss(local + "tcp LISTEN 0 244 [::]:5432 [::]:*\n")
+        plate = plate_from_listeners(both, allow, "ss")
+        self.assertEqual(plate.status, "broken")
+        self.assertIn("tcp :5432 :: - not in allowlist", plate.evidence[0])
+
+    def test_unreadable_ss_is_unknown_not_intact(self):
+        allow = allowlist_from_config({"ports": {"allow": [22]}})
+        for text in (
+            "ss: command not found",
+            "tcp LISTEN 0 128 0.0.0.0:mysql 0.0.0.0:*",
+            "tcp ESTAB 0 0 10.0.0.2:22 198.51.100.4:51000",
+            "tcp        0      0 0.0.0.0:3306   0.0.0.0:*    LISTEN   812/mysqld",
+        ):
+            runner = FakeRunner({tuple(SS_ARGV): canned(SS_ARGV, text)})
+            plate = collect_ports(runner, allow, proc_reader=lambda: {})
+            self.assertEqual(plate.status, "unknown", text)
+            self.assertIsNotNone(plate.error)
+
+    def test_unreadable_allowlist_is_unknown(self):
+        runner = FakeRunner({tuple(SS_ARGV): canned(SS_ARGV, SS_TEXT)})
+        for item in ("8000-8010", "22/sctp", 70000, {"proto": "tcp"}):
+            report = collect_report(
+                {"ports": {"allow": [item]}, "secrets": {"path": "/tmp/shieldwall-missing-scan-path"}},
+                runner,
+                log_reader=missing_log,
+                which=lambda _name: None,
+            )
+            plate = report.plates[1]
+            self.assertEqual(plate.status, "unknown", item)
+            self.assertIn("allowlist", plate.error)
 
     def test_proto_specific_allowlist(self):
         allow = allowlist_from_config({"ports": {"allow": ["22/tcp"], "proto": {"udp": [53]}}})
@@ -108,11 +170,9 @@ class PortAllowlistTests(unittest.TestCase):
             allow,
             proc_reader=lambda: {"tcp": PROC_TCP, "tcp6": PROC_TCP6, "udp": PROC_UDP, "udp6": ""},
         )
-        self.assertEqual(plate.status, "broken")
+        self.assertEqual(plate.status, "intact")
         self.assertIn("source: proc", plate.evidence)
-        blob = "\n".join(plate.evidence)
-        self.assertIn(":631", blob)
-        self.assertIn("not in allowlist", blob)
+        self.assertIn("tcp :631 127.0.0.1 - this machine only", plate.evidence)
 
     def test_missing_ss_and_proc_is_unknown(self):
         plate = collect_ports(FakeRunner({}), Allowlist(configured=True), proc_reader=lambda: {})

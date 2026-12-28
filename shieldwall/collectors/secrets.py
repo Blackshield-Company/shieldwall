@@ -42,20 +42,82 @@ SKIP_EXT = {
     ".xz",
     ".zip",
 }
+# In source code only a quoted value is a secret: a bare word is the name of a variable.
+CODE_EXT = {
+    ".c",
+    ".cc",
+    ".cjs",
+    ".cpp",
+    ".cs",
+    ".dart",
+    ".ex",
+    ".gd",
+    ".go",
+    ".h",
+    ".hpp",
+    ".java",
+    ".js",
+    ".jsx",
+    ".kt",
+    ".lua",
+    ".mjs",
+    ".odin",
+    ".php",
+    ".pl",
+    ".py",
+    ".pyi",
+    ".rb",
+    ".rs",
+    ".scala",
+    ".svelte",
+    ".swift",
+    ".ts",
+    ".tsx",
+    ".vue",
+    ".zig",
+}
 MAX_FILES = 5000
 MAX_BYTES = 1_000_000
 
 RULES = (
-    ("aws-access-key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
-    ("private-key", re.compile(r"-----BEGIN (?:RSA |DSA |EC |OPENSSH )?PRIVATE KEY-----")),
-    ("github-pat", re.compile(r"\bghp_[A-Za-z0-9]{36}\b")),
-    ("slack-token", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b")),
-    (
-        "hardcoded-secret",
-        re.compile(
-            r"(?i)\b(?:api[_-]?key|secret|passwd|password|token)\b\s*[:=]\s*['\"][^'\"]{8,}['\"]"
-        ),
-    ),
+    ("private-key", re.compile(r"-----BEGIN (?:[A-Z]+ )*PRIVATE KEY(?: BLOCK)?-----")),
+    ("aws-access-key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ("github-pat", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,}|\bgithub_pat_[A-Za-z0-9_]{50,}")),
+    ("gitlab-token", re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}")),
+    ("slack-token", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}")),
+    ("stripe-live-key", re.compile(r"\b[rs]k_live_[A-Za-z0-9]{16,}")),
+    ("google-api-key", re.compile(r"\bAIza[A-Za-z0-9_-]{35}")),
+    ("npm-token", re.compile(r"\bnpm_[A-Za-z0-9]{36}")),
+    ("ai-service-key", re.compile(r"\bsk-[A-Za-z0-9_-]{20,}")),
+)
+_SETTING = re.compile(r"\b([A-Za-z_][\w.-]{0,80})[\"']?\s{0,8}(?:=>|:=|[:=])\s{0,8}")
+_SECRET_NAME = re.compile(
+    r"(?:api[_-]?key|secret|secret[_-]?key(?:[_-]?base)?|passwd|password|passphrase"
+    r"|[._-]pass|[._-]pwd|token|(?:access|auth|private|encryption)[_-]?key)$",
+    re.IGNORECASE,
+)
+_SECRET_WORD = re.compile(r"key|secret|pass|pwd|token", re.IGNORECASE)
+_URL_LOGIN = re.compile(
+    r"\b[a-z][a-z0-9+.-]{1,20}://[^\s:@/\"']{0,64}:([^\s@/\"']{3,200})@", re.IGNORECASE
+)
+_BARE_VALUE = re.compile(r"\S*")
+# Values that point at a secret kept somewhere else, or are plainly a blank to fill in.
+_STAND_IN = re.compile(
+    r"""
+    .*(?:\$\{|\$\(|\{\{)
+    | \$[A-Z_][A-Z0-9_]*$
+    | <.*>$ | \*+$ | [xX]+$ | [Yy]our[-_ ]
+    | !(?:vault|Ref|Sub|GetAtt|secret|env)\b
+    | https?://
+    | (?:process\.env|os\.environ|env\.|var\.|secrets\.|vault:|ENC\[|arn:|file:)
+    | (?:~|\.{1,2})/
+    | /(?:run|etc|var|home|opt|usr|mnt|srv|root|tmp|secrets?|app|data|config)/
+    """,
+    re.VERBOSE,
+)
+_BARE_STAND_IN = re.compile(
+    r"[A-Za-z_][\w.]*(?:\([^)]*\)?|\[[\"'][^\"']*[\"']\]?)$|(?:required|optional|disabled|undefined)$",
+    re.IGNORECASE,
 )
 
 _RULE_KEYS = ("rule_id", "rule", "id", "check_id", "check")
@@ -110,6 +172,54 @@ def fnmatch_path(value: str, pat: str) -> bool:
     return fnmatch.fnmatch(value, pat)
 
 
+def stands_in(value: str, quoted: bool) -> bool:
+    if _STAND_IN.match(value):
+        return True
+    return not quoted and _BARE_STAND_IN.match(value) is not None
+
+
+def _is_setting(line: str, match: re.Match) -> bool:
+    """False for text that only looks like a secret's name and value."""
+    start = match.start()
+    if line.endswith("${", 0, start) and line.startswith("?", match.end()):
+        return False  # ${DB_PASSWORD:?message}, a check that the variable is set
+    # "Revoke token": "Remove access" is a sentence from a menu, not a setting's name.
+    quote = line[match.end(1)]
+    return quote not in ("'", '"') or line.endswith(quote, 0, start)
+
+
+def written_out(line: str, in_code: bool = False) -> str | None:
+    """The rule a line breaks by holding a secret's value, or None."""
+    if "://" in line:
+        for match in _URL_LOGIN.finditer(line):
+            if not stands_in(match.group(1), True):
+                return "url-password"
+    if not _SECRET_WORD.search(line):
+        return None
+    for match in _SETTING.finditer(line):
+        if not _SECRET_NAME.search(match.group(1)) or not _is_setting(line, match):
+            continue
+        quote = line[match.end() : match.end() + 1]
+        quoted = quote in ("'", '"')
+        if quoted:
+            close = line.find(quote, match.end() + 1)
+            value = line[match.end() + 1 : close if close >= 0 else len(line)]
+        elif in_code:
+            continue
+        else:
+            value = _BARE_VALUE.match(line, match.end()).group().rstrip(",;}]")
+        if len(value) >= 8 and not stands_in(value, quoted):
+            return "hardcoded-secret"
+    return None
+
+
+def find_rule(line: str, in_code: bool = False, rules=RULES) -> str | None:
+    for rule_id, pattern in rules:
+        if pattern.search(line):
+            return rule_id
+    return written_out(line, in_code)
+
+
 def scan_file(path: Path, root: Path) -> list[SecretHit]:
     try:
         size = path.stat().st_size
@@ -129,14 +239,13 @@ def scan_file(path: Path, root: Path) -> list[SecretHit]:
     rel = os.path.relpath(path, root).replace("\\", "/")
     hits: list[SecretHit] = []
     seen: set[str] = set()
-    for rule_id, pattern in RULES:
-        if rule_id in seen:
-            continue
-        for index, line in enumerate(text.splitlines(), start=1):
-            if pattern.search(line):
-                hits.append(SecretHit(path=rel, rule_id=rule_id, line=index))
-                seen.add(rule_id)
-                break
+    in_code = path.suffix.lower() in CODE_EXT
+    rules = [rule for rule in RULES if rule[1].search(text)]
+    for index, line in enumerate(text.splitlines(), start=1):
+        rule_id = find_rule(line, in_code, rules)
+        if rule_id and rule_id not in seen:
+            hits.append(SecretHit(path=rel, rule_id=rule_id, line=index))
+            seen.add(rule_id)
     return hits
 
 

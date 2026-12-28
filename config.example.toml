@@ -1,5 +1,5 @@
 # Copy to ~/.config/shieldwall/config.toml
-# An empty allowlist treats every listening port as unexpected.
+# An empty allowlist treats every port open to the network as unexpected.
 
 [ports]
 allow = [22]
@@ -8,7 +8,7 @@ allow = [22]
 udp = [53]
 
 [ssh]
-last_n = 20
+last_n = 20  # how many logins to list; every login read counts
 fail_broken = 10
 
 [secrets]

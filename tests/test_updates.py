@@ -38,6 +38,17 @@ class UpdateParseTests(unittest.TestCase):
         self.assertEqual(parse_dnf_check_update("Last metadata expiration check: now\n", 0), [])
         self.assertIsNone(parse_dnf_check_update("Error: lock\n", 1))
 
+    def test_dnf_obsoletes_are_not_counted_twice(self):
+        text = DNF_PENDING + "Obsoleting Packages\nnew.x86_64  2  updates\n    old.x86_64  1  @fedora\n"
+        self.assertEqual(parse_dnf_check_update(text, 100), ["bash.x86_64", "openssl.x86_64"])
+
+    def test_dnf_wrapped_name(self):
+        text = "a-very-long-package-name.noarch\n                 1:2.3-4.fc40      updates\n"
+        self.assertEqual(parse_dnf_check_update(text, 100), ["a-very-long-package-name.noarch"])
+
+    def test_dnf_unread_list_is_unknown_not_empty(self):
+        self.assertIsNone(parse_dnf_check_update("something else\n", 100))
+
     def test_checkupdates_variants(self):
         self.assertEqual(parse_checkupdates(PAC_PENDING, 0), ["bash"])
         self.assertEqual(parse_checkupdates("", 2), [])

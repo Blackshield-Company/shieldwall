@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from shieldwall.collectors.secrets import collect_secrets, parse_secretsweep
+from shieldwall.collectors.secrets import collect_secrets, find_rule, parse_secretsweep
 from shieldwall.commands import secretsweep_argv
 from shieldwall.model import DISCLAIMER
 from shieldwall.render import render_text
@@ -16,7 +16,67 @@ PASSWORD = "example-secret-value"
 PRIVATE = "-----BEGIN OPENSSH PRIVATE KEY-----"
 
 
+FAKE = "hunter2" * 2
+
+WRITTEN_OUT = (
+    (f"DB_PASSWORD={FAKE}", "hardcoded-secret"),
+    (f'DB_PASSWORD="{FAKE}"', "hardcoded-secret"),
+    (f"DB_PASS={FAKE}", "hardcoded-secret"),
+    (f"      POSTGRES_PASSWORD: {FAKE}", "hardcoded-secret"),
+    (f'{{"password": "{FAKE}"}}', "hardcoded-secret"),
+    ("SECRET_KEY_BASE=0a1b2c3d4e5f60718293", "hardcoded-secret"),
+    ("AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "hardcoded-secret"),
+    ("ADMIN_PASSWORD=$ecureP4ss99", "hardcoded-secret"),
+    ("ADMIN_PASSWORD=!MyPassw0rd", "hardcoded-secret"),
+    ("ADMIN_PASSWORD=abc(def)123", "hardcoded-secret"),
+    (f"DATABASE_URL=postgres://app:{FAKE}@db:5432/app", "url-password"),
+    ("-----BEGIN ENCRYPTED PRIVATE KEY-----", "private-key"),
+    ("x: github_pat_" + "a" * 59, "github-pat"),
+    ("x: glpat-" + "a" * 20, "gitlab-token"),
+    ("x: sk_live_" + "a" * 24, "stripe-live-key"),
+    ("x: npm_" + "a" * 36, "npm-token"),
+)
+
+KEPT_ELSEWHERE = (
+    'DB_PASSWORD="${DB_PASSWORD}"',
+    "API_KEY=${API_KEY}",
+    "DB_PASSWORD=${DB_PASSWORD:?Variable not set}",
+    "POSTGRES_PASSWORD_FILE: /run/secrets/db",
+    'password: "{{ vault_db_password }}"',
+    "DB_URL=postgres://app:${DB_PASSWORD}@db/app",
+    "TOKEN_TTL=360000000",
+    "secret: <your-secret-here>",
+    "password = get_password()",
+    "password = request.form['password']",
+    "token = process.env.API_TOKEN",
+    'token: "https://example.com/oauth/token"',
+    "ssl_private_key: ./server.key",
+    "password: !vault |",
+    '"Revoke token": "Remove access"',
+    'label = shown ? "Hide password" : "Show password"',
+)
+
+
 class SecretTests(unittest.TestCase):
+    def test_written_out_secrets(self):
+        for line, rule_id in WRITTEN_OUT:
+            self.assertEqual(find_rule(line), rule_id, line)
+
+    def test_references_are_not_secrets(self):
+        for line in KEPT_ELSEWHERE:
+            self.assertIsNone(find_rule(line), line)
+
+    def test_source_code_needs_a_quoted_value(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "app.py").write_text("password = password_from_user\n", encoding="utf-8")
+            plate = collect_secrets(FakeRunner({}), str(root), which=lambda _n: None)
+            self.assertEqual(plate.status, "intact")
+            (root / "app.py").write_text(f"DB_PASSWORD = '{FAKE}'\n", encoding="utf-8")
+            plate = collect_secrets(FakeRunner({}), str(root), which=lambda _n: None)
+            self.assertEqual(plate.evidence[0], "app.py:1 hardcoded-secret")
+            self.assertNotIn(FAKE, json.dumps(plate.to_dict()))
+
     def test_builtin_redacts_and_honors_ignore(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

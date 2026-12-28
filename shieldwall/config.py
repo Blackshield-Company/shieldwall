@@ -36,8 +36,19 @@ class Allowlist:
         return port in self.by_proto.get(proto, set())
 
 
+def _port_number(value: object) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"not a port number: {value!r}") from None
+
+
 def _add_port(allowlist: Allowlist, port: int, proto: str | None) -> None:
+    if not 0 <= port <= 65535:
+        raise ValueError(f"port out of range: {port}")
     if proto:
+        if proto.lower() not in ("tcp", "udp"):
+            raise ValueError(f"unknown protocol: {proto}")
         allowlist.by_proto.setdefault(proto.lower(), set()).add(port)
     else:
         allowlist.any_proto.add(port)
@@ -51,12 +62,12 @@ def _parse_allow_item(allowlist: Allowlist, item: object) -> None:
         text = item.strip()
         if "/" in text:
             port_s, proto = text.split("/", 1)
-            _add_port(allowlist, int(port_s), proto.strip().lower())
+            _add_port(allowlist, _port_number(port_s), proto.strip().lower())
         else:
-            _add_port(allowlist, int(text), None)
+            _add_port(allowlist, _port_number(text), None)
         return
     if isinstance(item, dict):
-        port = int(item["port"])
+        port = _port_number(item.get("port"))
         proto = item.get("proto")
         _add_port(allowlist, port, str(proto).lower() if proto else None)
         return
@@ -74,7 +85,7 @@ def allowlist_from_config(cfg: dict) -> Allowlist:
         _parse_allow_item(allowlist, item)
     for proto, values in proto_map.items():
         for value in values:
-            _add_port(allowlist, int(value), str(proto))
+            _add_port(allowlist, _port_number(value), str(proto))
     return allowlist
 
 

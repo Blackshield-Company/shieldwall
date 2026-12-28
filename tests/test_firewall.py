@@ -39,6 +39,42 @@ table inet filter {
 }
 """
 
+NFT_FINAL_DROP = """
+table inet filter {
+	chain input {
+		type filter hook input priority filter; policy accept;
+		ct state { established, related } accept
+		tcp dport 22 accept
+		counter packets 5 bytes 9 drop
+	}
+}
+"""
+
+NFT_V4_ONLY = """
+table ip filter {
+	chain INPUT {
+		type filter hook input priority filter; policy drop;
+	}
+}
+table ip6 filter {
+	chain INPUT {
+		type filter hook input priority filter; policy accept;
+	}
+}
+"""
+
+NFT_FIREWALLD = """
+table inet firewalld {
+	chain filter_INPUT {
+		type filter hook input priority filter + 10; policy accept;
+		ct state { established, related } accept
+		iifname "lo" accept
+		jump filter_INPUT_ZONES
+		reject with icmpx admin-prohibited
+	}
+}
+"""
+
 NFT_MIXED = """
 table inet filter {
 	chain input {
@@ -89,9 +125,23 @@ class FirewallParseTests(unittest.TestCase):
         info = parse_nft_ruleset(NFT_ACCEPT)
         self.assertEqual(info["status"], "scored")
 
-    def test_nft_mixed_input_is_scored(self):
+    def test_nft_drop_wins_over_a_second_accept_chain(self):
+        # fail2ban and others add an accept chain of their own; a drop is still final
         info = parse_nft_ruleset(NFT_MIXED)
-        self.assertEqual(info["status"], "scored")
+        self.assertEqual(info["status"], "intact")
+
+    def test_nft_final_drop_rule_counts_as_the_default(self):
+        info = parse_nft_ruleset(NFT_FINAL_DROP)
+        self.assertEqual((info["status"], info["policy"]), ("intact", "drop"))
+        logged = NFT_FINAL_DROP.replace("counter packets", 'log prefix "in: " level info counter packets')
+        self.assertEqual(parse_nft_ruleset(logged)["status"], "intact")
+
+    def test_nft_open_ipv6_is_scored(self):
+        info = parse_nft_ruleset(NFT_V4_ONLY)
+        self.assertEqual((info["status"], info["policy"]), ("scored", "v4 only"))
+
+    def test_nft_other_families_do_not_count(self):
+        self.assertIsNone(parse_nft_ruleset(NFT_DROP.replace("table inet", "table bridge")))
 
     def test_nft_empty_is_not_a_policy(self):
         self.assertIsNone(parse_nft_ruleset(""))
@@ -170,6 +220,29 @@ class FirewallCollectTests(unittest.TestCase):
         )
         plate = collect_firewall(runner)
         self.assertEqual(plate.status, "intact")
+
+    def test_firewalld_rules_are_judged_by_the_zone(self):
+        for listing, status in ((FIREWALLD_DEFAULT, "intact"), (FIREWALLD_ACCEPT, "scored")):
+            runner = FakeRunner(
+                {
+                    tuple(NFT_ARGV): canned(NFT_ARGV, NFT_FIREWALLD),
+                    tuple(FIREWALLD_STATE_ARGV): canned(FIREWALLD_STATE_ARGV, "running\n"),
+                    tuple(FIREWALLD_LIST_ARGV): canned(FIREWALLD_LIST_ARGV, listing),
+                }
+            )
+            self.assertEqual(collect_firewall(runner).status, status)
+        alone = FakeRunner({tuple(NFT_ARGV): canned(NFT_ARGV, NFT_FIREWALLD)})
+        self.assertEqual(collect_firewall(alone).status, "intact")
+
+    def test_unread_default_policy_is_unknown(self):
+        ufw = FakeRunner({tuple(UFW_STATUS_ARGV): canned(UFW_STATUS_ARGV, "Status: active\n")})
+        firewalld = FakeRunner(
+            {tuple(FIREWALLD_STATE_ARGV): canned(FIREWALLD_STATE_ARGV, "running\n")}
+        )
+        for runner in (ufw, firewalld):
+            plate = collect_firewall(runner)
+            self.assertEqual(plate.status, "unknown")
+            self.assertIn("default policy not read", plate.error)
 
     def test_firewalld_stopped_is_broken(self):
         runner = FakeRunner(

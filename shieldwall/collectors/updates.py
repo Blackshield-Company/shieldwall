@@ -1,6 +1,10 @@
+import re
+
 from shieldwall.commands import APT_ARGV, CHECKUPDATES_ARGV, DNF_ARGV
 from shieldwall.model import Plate, unknown_plate
 from shieldwall.runner import access_denied
+
+_RPM_NAME = re.compile(r"\S+\.(?:x86_64|aarch64|noarch|i[3-6]86|armv7hl|ppc64le|s390x)(?!\S)")
 
 
 def parse_apt_upgradable(text: str) -> list[str]:
@@ -26,14 +30,13 @@ def parse_dnf_check_update(text: str, returncode: int | None) -> list[str] | Non
     names: list[str] = []
     for raw in text.splitlines():
         line = raw.strip()
-        if not line or line.lower().startswith("last metadata"):
-            continue
-        if line.endswith(":") or line.startswith("Obsoleting"):
-            continue
-        parts = line.split()
-        if len(parts) >= 3 and "." in parts[0]:
-            names.append(parts[0])
-    return names
+        if line.lower().startswith("obsoleting"):
+            break  # what follows only repeats packages
+        # A long name can stand on a line of its own, with the version on the next.
+        match = _RPM_NAME.match(line)
+        if match:
+            names.append(match.group())
+    return names or None  # 100 means updates are waiting, so an empty list was misread
 
 
 def parse_checkupdates(text: str, returncode: int | None) -> list[str] | None:

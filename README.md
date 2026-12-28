@@ -38,7 +38,7 @@ python3 -m shieldwall --config config.example.toml serve --host 127.0.0.1 --port
 
 `serve` binds to loopback only and refuses any other host. It also answers only requests whose `Host` header is a loopback name (`localhost`, `127.0.0.1`, `[::1]`), so a web page cannot DNS-rebind its own name to read the dashboard. It serves one HTML page plus `GET /api/plates`. Nothing on that screen changes the machine.
 
-Copy `config.example.toml` to `~/.config/shieldwall/config.toml`. Until `[ports] allow` lists the listeners you expect, every listening port is unexpected and the ports plate is broken.
+Copy `config.example.toml` to `~/.config/shieldwall/config.toml`. Until `[ports] allow` lists the listeners you expect, every port open to the network is unexpected and the ports plate is broken. Listeners that only this machine can reach (`127.0.0.1`, `::1`) are shown but never flagged.
 
 Colors use the Blackshield palette: blood `#8b0000`, steel `#8c9ca8`, bone `#e8dcc4`, void `#0c0c0e`. `--no-color` or `NO_COLOR` turns ANSI off.
 
@@ -59,9 +59,9 @@ python3 -m unittest discover -s tests -v
 - No multi-host agent, snapshot diff, baseline pack, or local report export.
 - No remediation. Closing ports, enabling a firewall, or installing updates is out of scope.
 - No polkit or setuid helper. Unreadable firewall state or logs stay `unknown`.
-- Port allowlist is TOML, not a YAML rule pack. An empty allowlist flags every listener.
+- Port allowlist is TOML, not a YAML rule pack. An empty allowlist flags every port open to the network.
 - If more than one firewall tool is installed, the first readable policy wins: nftables, then firewalld, then ufw.
-- SSH covers the last N matching events in the journal tail (or auth log), not a strict 24 hour query. Usernames are omitted; source addresses are shown.
+- SSH counts every login in the tail of the journal (or auth log), not a strict 24 hour query. `last_n` only sets how many are listed. Usernames are omitted; source addresses are shown.
 - The built-in secret scanner is a small rule set and can false-positive. `secretsweep scan <path> --format json` is used when that command is on `PATH`. `.shieldwallignore` is local only.
 - Package-manager checks differ by distro and report `unknown` on lock, timeout, or a missing tool. They never install.
 
