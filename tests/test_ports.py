@@ -76,6 +76,37 @@ class PortParseTests(unittest.TestCase):
         self.assertTrue(read_ss("tcp ESTAB 0 0 10.0.0.2:22 198.51.100.4:51000").connections)
         self.assertFalse(read_ss("ss: command not found").recognised)
 
+    def test_connection_states_without_netid_never_report_no_listeners(self):
+        header = "State Recv-Q Send-Q Local Address:Port Peer Address:Port\n"
+        for state in ("CLOSING", "CLOSE", "ESTAB", "TIME-WAIT", "NEW-SYN-RECV"):
+            text = f"{header}{state} 0 0 10.0.0.2:12345 198.51.100.4:51000\n"
+            table = read_ss(text)
+            self.assertTrue(table.connections, state)
+            self.assertEqual(table.listeners, [], state)
+            plate = collect_ports(
+                FakeRunner({tuple(SS_ARGV): canned(SS_ARGV, text)}),
+                Allowlist(),
+                proc_reader=lambda: {},
+            )
+            self.assertEqual(plate.status, "unknown", state)
+
+    def test_proc_net_malformed_addresses_skipped(self):
+        text = "\n".join(
+            [
+                "   0: 00000000:0016:extra 00000000:0000 0A 0 0 0 0 0 0",
+                "   1: 0100007F:0277:00 00000000:0000 0A 0 0 0 0 0 0",
+                "   2: 00000000:10000 00000000:0000 0A 0 0 0 0 0 0",
+                "   3: 00000000:0016 00000000:0000 0A 0 0 0 0 0 0",
+            ]
+        )
+        listeners = parse_proc_net(text, "tcp")
+        self.assertEqual([(item.port, item.bind) for item in listeners], [(22, "0.0.0.0")])
+
+    def test_split_addr_rejects_out_of_range_port(self):
+        table = read_ss("tcp LISTEN 0 128 0.0.0.0:99999 0.0.0.0:*\n")
+        self.assertEqual(table.unread, 1)
+        self.assertEqual(table.listeners, [])
+
     def test_local_addresses(self):
         for host in ("127.0.0.1", "127.0.0.53", "::1", "::ffff:127.0.0.1", "::ffff:7f00:1"):
             self.assertTrue(is_local(host), host)

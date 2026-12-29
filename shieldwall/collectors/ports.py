@@ -19,11 +19,15 @@ _PROCESS = re.compile(r'\(\("([^"]+)"')
 _ADDRESS = re.compile(r"(?:\[([^\]]*)\]|([^\[\]%]*))(?:%[^:\]]+)?:(\d+)")
 _HEADER = re.compile(r"Netid\s+State|State\s+Recv-Q", re.IGNORECASE)
 _CONNECTION_STATES = {
+    "CLOSE",
     "CLOSE-WAIT",
+    "CLOSING",
     "ESTAB",
     "FIN-WAIT-1",
     "FIN-WAIT-2",
     "LAST-ACK",
+    "NEW-SYN-RECV",
+    "NEW_SYN_RECV",
     "SYN-RECV",
     "SYN-SENT",
     "TIME-WAIT",
@@ -52,8 +56,11 @@ def split_addr(local: str) -> tuple[str, int]:
     match = _ADDRESS.fullmatch(local)
     if not match:
         raise ValueError(f"bad address: {local}")
+    port = int(match.group(3))
+    if not 0 <= port <= 65535:
+        raise ValueError(f"port out of range: {port}")
     host = match.group(1) if match.group(1) is not None else match.group(2)
-    return host.split("%", 1)[0], int(match.group(3))
+    return host.split("%", 1)[0], port
 
 
 def is_local(host: str) -> bool:
@@ -130,11 +137,13 @@ def parse_proc_net(text: str, kind: str) -> list[Listener]:
             continue
         if base == "udp" and state != "07":
             continue
-        ip_hex, port_hex = local.split(":")
         try:
+            ip_hex, port_hex = local.split(":")
             host = decode_proc_ip(ip_hex)
             port = int(port_hex, 16)
         except ValueError:
+            continue
+        if not 0 <= port <= 65535:
             continue
         found.append(Listener(proto=base, port=port, bind=host, process=""))
     return found

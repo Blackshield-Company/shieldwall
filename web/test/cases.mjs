@@ -28,6 +28,8 @@ export const CASES = [
 ["ports","link-local with scope",{ports:SS+'udp UNCONN 0 0 [fe80::1]%eth0:546 [::]:* users:(("dhclient",pid=1,fd=3))',allow:"22/tcp"},"broken"],
 ["ports","garbage",{ports:"ss: command not found",allow:"22"},"unknown"],
 ["ports","header only",{ports:SS,allow:"22"},"intact"],
+["ports","closing connections without Netid",{ports:"State Recv-Q Send-Q Local Address:Port Peer Address:Port\nCLOSING 0 0 10.0.0.2:12345 1.2.3.4:5\n",allow:"22"},"unknown"],
+["ports","CLOSE socket without Netid",{ports:"State Recv-Q Send-Q Local Address:Port Peer Address:Port\nCLOSE 0 0 10.0.0.2:12345 1.2.3.4:5\n",allow:"22"},"unknown"],
 ["ports","allowlist range",{ports:SS+'tcp LISTEN 0 128 0.0.0.0:8005 0.0.0.0:*',allow:"8000-8010"},"unknown"],
 ["ports","allowlist toml",{ports:SS+'tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:*\nudp UNCONN 0 0 0.0.0.0:51820 0.0.0.0:*',allow:'[ports]\nallow = [22]\n\n[ports.proto]\nudp = [51820]'},"intact"],
 ["ssh","quiet",{ssh:f+"1 h sshd[1]: Accepted publickey for deploy from 198.51.100.4 port 41022 ssh2"},"intact"],

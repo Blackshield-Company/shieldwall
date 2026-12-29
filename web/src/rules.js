@@ -144,7 +144,7 @@ export function parseAllowlist(text) {
 
 function splitAddress(local) {
   const m = /^(?:\[([^\]]*)\]|(.*?))(?:%[^:\]]+)?:(\d+)$/.exec(local);
-  if (!m) return null;
+  if (!m || Number(m[3]) > 65535) return null;
   return { host: (m[1] ?? m[2]).split("%")[0], port: Number(m[3]) };
 }
 
@@ -160,7 +160,7 @@ export function parseSs(text) {
     if (/^(?:Netid\s+State|State\s+Recv-Q)/i.test(line)) { out.recognised = true; continue; }
     let parts = line.split(/\s+/);
     if (/^(?:LISTEN|UNCONN)$/.test(parts[0])) parts = [parts[0] === "LISTEN" ? "tcp" : "udp", ...parts]; // ss without the Netid column
-    if (/^(?:ESTAB|TIME-WAIT|CLOSE-WAIT|FIN-WAIT-\d|SYN-SENT|SYN-RECV|LAST-ACK)$/.test(parts[0])) { out.other = true; continue; }
+    if (/^(?:ESTAB|TIME-WAIT|CLOSE|CLOSE-WAIT|CLOSING|FIN-WAIT-\d|SYN-SENT|SYN-RECV|NEW-SYN-RECV|NEW_SYN_RECV|LAST-ACK)$/.test(parts[0])) { out.other = true; continue; }
     const kind = /^(tcp|udp)/i.exec(parts[0]);
     if (!kind) continue;
     if (/^\d+$/.test(parts[1] || "")) { out.netstat = true; continue; }
