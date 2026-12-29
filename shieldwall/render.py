@@ -22,8 +22,13 @@ def color_enabled(no_color: bool) -> bool:
     return sys.stdout.isatty()
 
 
+def _clean(text) -> str:
+    collapsed = " ".join(str(text).split())
+    return "".join(ch for ch in collapsed if ord(ch) >= 32 and not 0x7F <= ord(ch) <= 0x9F)
+
+
 def _cell(text: str) -> str:
-    text = " ".join(str(text).split())
+    text = _clean(text)
     if len(text) > COL_W - 1:
         text = text[: COL_W - 1]
     return text.ljust(COL_W)
@@ -40,10 +45,11 @@ def _rule() -> str:
 def render_text(report: Report, color: bool = True) -> str:
     statuses = [plate.status for plate in report.plates]
     phrase = meter_phrase(report.meter, statuses)
-    filled = round(report.meter.score / 100 * 20)
+    filled = max(0, min(20, round(report.meter.score / 100 * 20)))
     bar = "#" * filled + ":" * (20 - filled)
     bar_color = report.meter.label if report.meter.label in RGB else "bone"
-    host = report.host if len(report.host) <= 24 else report.host[:24]
+    clean_host = _clean(report.host)
+    host = clean_host if len(clean_host) <= 24 else clean_host[:24]
     left = " SHIELDWALL"
     right = f"host: {host} "
     gap = WIDTH - 2 - len(left) - len(right)
@@ -51,7 +57,7 @@ def render_text(report: Report, color: bool = True) -> str:
         gap = 1
         right = right[: max(0, WIDTH - 2 - len(left) - 1)]
     header = "|" + paint(left, "blood", color) + (" " * gap) + paint(right, "bone", color) + "|"
-    meter_plain = f"  [{bar}]  ARMOR {report.meter.score:<3}  {phrase}"
+    meter_plain = f"  [{bar}]  ARMOR {report.meter.score:<3}  {phrase}"[: WIDTH - 2]
     meter_line = "|" + paint(meter_plain.ljust(WIDTH - 2), bar_color, color) + "|"
     note = f"  {DISCLAIMER}"
     note_line = "|" + paint(note.ljust(WIDTH - 2), "bone", color) + "|"
@@ -78,7 +84,7 @@ def render_text(report: Report, color: bool = True) -> str:
         _rule(),
     ]
     for item in _footer(report):
-        text = " " + item
+        text = " " + _clean(item)
         if len(text) > WIDTH - 2:
             text = text[: WIDTH - 3] + "."
         lines.append("|" + text.ljust(WIDTH - 2) + "|")
