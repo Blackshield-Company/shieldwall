@@ -300,6 +300,7 @@ def collect_firewall(runner) -> Plate:
                     not verbose.not_found
                     and not verbose.timed_out
                     and not access_denied(verbose)
+                    and verbose.returncode == 0
                 ):
                     policy = parse_ufw_default(verbose.blob()) or policy
                 return _ufw_plate(policy)

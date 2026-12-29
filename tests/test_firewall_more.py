@@ -171,6 +171,37 @@ class FirewallCollectEdgeTests(unittest.TestCase):
         )
         self.assertEqual(collect_firewall(timed).status, "unknown")
 
+    def test_ufw_failed_verbose_is_unknown_without_a_status_default(self):
+        runner = FakeRunner(
+            {
+                tuple(UFW_STATUS_ARGV): canned(UFW_STATUS_ARGV, "Status: active\n"),
+                tuple(UFW_VERBOSE_ARGV): canned(
+                    UFW_VERBOSE_ARGV,
+                    "Status: active\nDefault: deny (incoming)\n",
+                    returncode=1,
+                ),
+            }
+        )
+        plate = collect_firewall(runner)
+        self.assertEqual((plate.status, plate.detail), ("unknown", "policy unknown"))
+        self.assertEqual(plate.error, "ufw active, default policy not read")
+
+    def test_ufw_failed_verbose_keeps_definite_status_default(self):
+        runner = FakeRunner(
+            {
+                tuple(UFW_STATUS_ARGV): canned(
+                    UFW_STATUS_ARGV, "Status: active\nDefault: deny (incoming)\n"
+                ),
+                tuple(UFW_VERBOSE_ARGV): canned(
+                    UFW_VERBOSE_ARGV,
+                    "Status: active\nDefault: allow (incoming)\n",
+                    returncode=1,
+                ),
+            }
+        )
+        plate = collect_firewall(runner)
+        self.assertEqual((plate.status, plate.detail), ("intact", "deny in"))
+
     def test_tool_errors_and_unreadable_outputs_report_unknown_reasons(self):
         cases = [
             ({tuple(NFT_ARGV): canned(NFT_ARGV, timed_out=True)}, "nft timed out"),
