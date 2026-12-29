@@ -122,3 +122,50 @@ class HostHeaderTests(unittest.TestCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+    def test_unknown_path_returns_404_without_calling_provider(self):
+        import http.client
+
+        calls = []
+
+        def provider():
+            calls.append(1)
+            raise RuntimeError("collectors failed")
+
+        httpd = start_server("127.0.0.1", 0, provider)
+        try:
+            port = httpd.server_address[1]
+            for path in ("/missing", "/favicon.ico"):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("GET", path, headers={"Host": f"127.0.0.1:{port}"})
+                resp = conn.getresponse()
+                resp.read()
+                conn.close()
+                self.assertEqual(resp.status, 404, path)
+            self.assertEqual(calls, [])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_render_and_serialize_errors_return_500(self):
+        import http.client
+
+        reports = {
+            "bad": {"meter": {"score": "not-a-number"}, "plates": []},
+            "unserializable": {"meter": {"score": 10}, "plates": [], "extra": object()},
+        }
+        current = {"key": "bad"}
+        httpd = start_server("127.0.0.1", 0, lambda: reports[current["key"]])
+        try:
+            port = httpd.server_address[1]
+            for key, path in (("bad", "/"), ("unserializable", "/api/plates")):
+                current["key"] = key
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("GET", path, headers={"Host": f"127.0.0.1:{port}"})
+                resp = conn.getresponse()
+                resp.read()
+                conn.close()
+                self.assertEqual(resp.status, 500, (key, path))
+        finally:
+            httpd.shutdown()
+            httpd.server_close()

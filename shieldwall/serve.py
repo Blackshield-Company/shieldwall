@@ -178,27 +178,34 @@ def make_handler(provider):
             if not host_header_ok(self.headers.get("Host")):
                 self.send_error(421, "host not allowed")
                 return
-            path = urlparse(self.path).path
+            try:
+                path = urlparse(self.path).path
+            except ValueError:
+                self.send_error(400, "bad request path")
+                return
+            if path not in ("/", "/index.html", "/api/plates"):
+                self.send_error(404)
+                return
             try:
                 report = provider()
+                if path == "/api/plates":
+                    body = json.dumps(report).encode("utf-8")
+                    ctype = "application/json; charset=utf-8"
+                else:
+                    body = render_html(report).encode("utf-8")
+                    ctype = "text/html; charset=utf-8"
             except Exception:
                 self.send_error(500, "collect failed")
-                return
-            if path == "/api/plates":
-                body = json.dumps(report).encode("utf-8")
-                ctype = "application/json; charset=utf-8"
-            elif path in ("/", "/index.html"):
-                body = render_html(report).encode("utf-8")
-                ctype = "text/html; charset=utf-8"
-            else:
-                self.send_error(404)
                 return
             self.send_response(200)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
     return Handler
 
