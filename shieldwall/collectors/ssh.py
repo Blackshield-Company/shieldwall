@@ -8,22 +8,18 @@ from shieldwall.model import Plate, unknown_plate
 from shieldwall.runner import access_denied
 
 # A login name can be empty or hold spaces, so the last "from" on the line is the address.
-_FAILED = re.compile(r"\bFailed \S+ for .*\bfrom (?P<addr>\S+) port \d+", re.IGNORECASE)
-_ACCEPTED = re.compile(r"\bAccepted \S+ for .*\bfrom (?P<addr>\S+) port \d+", re.IGNORECASE)
-_INVALID = re.compile(r"\bInvalid user .*\bfrom (?P<addr>\S+)", re.IGNORECASE)
-_PAM = re.compile(
-    r"\(sshd:auth\): authentication failure;.*\brhost=(?P<addr>\S+)", re.IGNORECASE
-)
-_KINDS = (
-    (_FAILED, "failed"),
-    (_ACCEPTED, "accepted"),
-    (_INVALID, "invalid"),
-    (_PAM, "pam"),
-)
+# Match the head and the last address separately to keep long lines linear in time.
+_FAILED_HEAD = re.compile(r"\bFailed \S+ for ", re.IGNORECASE)
+_ACCEPTED_HEAD = re.compile(r"\bAccepted \S+ for ", re.IGNORECASE)
+_INVALID_HEAD = re.compile(r"\bInvalid user ", re.IGNORECASE)
+_PAM_HEAD = re.compile(r"\(sshd:auth\): authentication failure;", re.IGNORECASE)
+_FROM_PORT = re.compile(r"\bfrom (?P<addr>\S+) port \d+", re.IGNORECASE)
+_FROM_ADDR = re.compile(r"\bfrom (?P<addr>\S+)", re.IGNORECASE)
+_RHOST = re.compile(r"\brhost=(?P<addr>\S+)", re.IGNORECASE)
 _REPEATED = re.compile(r"message repeated (\d+) times: \[")
+_LOG_PREFIX = re.compile(r"^(?:[^\[\]]*?\s)?sshd(?:-\w+)?\[\d+\]:\s*")
 _SSHD = re.compile(r"\bsshd(?:-\w+)?\[(\d+)\]")
 _SYSTEMD = re.compile(r"\bsystemd\[\d+\]: ")
-_MAX_LINE = 4000
 _MAX_REPEAT = 1000
 _ISO = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\S*)")
 _SYSLOG = re.compile(r"^([A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})")
@@ -45,21 +41,53 @@ def _stamp(line: str) -> str:
     return match.group(1) if match else ""
 
 
+def _last_match(pattern: re.Pattern, line: str) -> re.Match | None:
+    last = None
+    for match in pattern.finditer(line):
+        last = match
+    return last
+
+
+def _auth_hit(line: str) -> tuple[str, str] | None:
+    last = _last_match(_FROM_PORT, line)
+    if last is not None:
+        head = _FAILED_HEAD.search(line)
+        if head and head.end() <= last.start():
+            return "failed", last.group("addr")
+        head = _ACCEPTED_HEAD.search(line)
+        if head and head.end() <= last.start():
+            return "accepted", last.group("addr")
+    last = _last_match(_FROM_ADDR, line)
+    if last is not None:
+        head = _INVALID_HEAD.search(line)
+        if head and head.end() <= last.start():
+            return "invalid", last.group("addr")
+    last = _last_match(_RHOST, line)
+    if last is not None:
+        head = _PAM_HEAD.search(line)
+        if head and head.end() <= last.start():
+            return "pam", last.group("addr")
+    return None
+
+
 def parse_ssh_log(text: str) -> list[SSHEvent]:
     found: list[tuple[str, tuple[str, str], int, str]] = []
     counts: dict[tuple[str, str], Counter] = {}
     for raw in text.splitlines():
-        line = raw.strip()[:_MAX_LINE]
-        for pattern, kind in _KINDS:
-            match = pattern.search(line)
-            if match:
-                break
-        else:
+        line = raw.strip()
+        hit = _auth_hit(line)
+        if hit is None:
             continue
-        repeated = _REPEATED.search(line)
-        times = min(int(repeated.group(1)), _MAX_REPEAT) if repeated else 1
+        kind, addr = hit
+        prefix = _LOG_PREFIX.match(line)
+        repeated = _REPEATED.match(line, prefix.end() if prefix else 0)
+        if repeated:
+            digits = repeated.group(1).lstrip("0") or "0"
+            times = _MAX_REPEAT if len(digits) > 4 else min(int(digits), _MAX_REPEAT)
+        else:
+            times = 1
         process = _SSHD.search(line)
-        login = (process.group(1) if process else "", match.group("addr").rstrip(":"))
+        login = (process.group(1) if process else "", addr.rstrip(":"))
         counts.setdefault(login, Counter())[kind] += times
         found.append((kind, login, times, _stamp(line)))
 

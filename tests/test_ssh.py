@@ -81,6 +81,55 @@ class SSHParseTests(unittest.TestCase):
         self.assertEqual(self._failed(f"{line}\n{line}"), 2)
         self.assertEqual(self._failed(f"Oct 16 h sshd[1]: message repeated 15 times: [ {line}]"), 15)
 
+    def test_long_username_cannot_hide_failures(self):
+        text = "\n".join(
+            f"Dec 01 03:12:10 h sshd[{i + 1}]: Failed password for invalid user {'a' * 5000} "
+            f"from 203.0.113.9 port {1000 + i} ssh2"
+            for i in range(12)
+        )
+        events = parse_ssh_log(text)
+        self.assertEqual(sum(event.kind == "failed" for event in events), 12)
+        mapping = {}
+        for unit in ("ssh", "sshd"):
+            argv = journal_argv(unit)
+            mapping[tuple(argv)] = canned(argv, text)
+        plate = collect_ssh(FakeRunner(mapping), log_reader=missing_log)
+        self.assertEqual(plate.status, "broken")
+
+    def test_repeat_marker_in_username_is_not_a_syslog_repeat(self):
+        failed = (
+            "Dec 01 03:12:01 h sshd[1]: Failed password for invalid user "
+            "message repeated 999 times: [ x from 203.0.113.9 port 1 ssh2"
+        )
+        self.assertEqual(self._failed(failed), 1)
+        invalid = (
+            "Dec 01 03:12:01 h sshd[2]: Invalid user "
+            "message repeated 500 times: [ from 203.0.113.9 port 1"
+        )
+        self.assertEqual(self._failed(invalid), 1)
+
+    def test_long_unmatched_lines_parse_quickly(self):
+        import time
+
+        blob = "\n".join(
+            [
+                "Failed password for " * 30000,
+                "from x port 1 " + "Failed password for " * 30000,
+                "Invalid user " * 30000 + "done",
+            ]
+        )
+        started = time.monotonic()
+        parse_ssh_log(blob)
+        self.assertLess(time.monotonic() - started, 2.0)
+
+    def test_huge_repeat_count_is_bounded_and_does_not_crash(self):
+        line = (
+            "Dec 01 03:12:01 h sshd[1]: message repeated " + "9" * 5000
+            + " times: [ Failed password for root from 203.0.113.9 port 1 ssh2 ]"
+        )
+        events = parse_ssh_log(line)
+        self.assertEqual(sum(event.kind == "failed" for event in events), 1000)
+
     def test_odd_login_names(self):
         for name in ("", "two words", "x from 192.0.2.1 port 2"):
             line = f"h sshd-session[1]: Failed password for invalid user {name} from 203.0.113.9 port 1 ssh2"

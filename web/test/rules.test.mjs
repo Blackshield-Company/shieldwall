@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { AREAS, buildReport, isLocal, parseAllowlist, score } from "../src/rules.js";
+import { AREAS, buildReport, isLocal, parseAllowlist, readSshLog, score } from "../src/rules.js";
 import { SAMPLE } from "../src/sample.js";
 import { CASES } from "./cases.mjs";
 
@@ -34,6 +34,15 @@ test("parseAllowlist rejects malformed proto and quoted junk", () => {
   assert.equal(a.tcp.has(22), true);
   assert.equal(a.udp.has(53), true);
   assert.equal(a.any.size, 0);
+});
+
+test("ssh repeat counts are anchored and bounded", () => {
+  const injected = readSshLog("Dec 01 03:12:01 h sshd[1]: Failed password for invalid user message repeated 999 times: [ x from 203.0.113.9 port 1 ssh2");
+  assert.equal(injected.bad.length, 1);
+  const huge = readSshLog("Dec 01 03:12:01 h sshd[1]: message repeated " + "9".repeat(5000) + " times: [ Failed password for root from 203.0.113.9 port 1 ssh2 ]");
+  assert.equal(huge.bad.length, 1000);
+  const many = readSshLog("Dec 01 03:12:01 h sshd[1]: message repeated 5000 times: [ Failed password for root from 203.0.113.9 port 1 ssh2 ]");
+  assert.equal(many.bad.length, 1000);
 });
 
 test("nothing pasted is never a pass", () => {

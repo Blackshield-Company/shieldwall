@@ -321,29 +321,61 @@ export function checkPorts(text, allowText = "") {
 // ---------- SSH logins ----------
 const SSH_HELP = "Run sudo journalctl -u ssh -u sshd --no-pager -n 200 and paste that, or the end of /var/log/auth.log.";
 
+const SSH_PREFIX = /^(?:[^\[\]]*?\s)?sshd(?:-\w+)?\[\d+\]:\s*/;
+const REPEATED_MSG = /^message repeated (\d+) times: \[/;
+const MAX_REPEAT = 1000;
+
+const FAILED_HEAD = /\bFailed \S+ for /i, ACCEPTED_HEAD = /\bAccepted \S+ for /i;
+const INVALID_HEAD = /\bInvalid user /i, PAM_HEAD = /\(sshd:auth\): authentication failure;/i;
+const FROM_PORT = /\bfrom (\S+) port \d+/gi, FROM_ADDR = /\bfrom (\S+)/gi, RHOST = /\brhost=(\S+)/gi;
+
+function lastMatch(line, re) {
+  let last = null;
+  for (const m of line.matchAll(re)) last = m;
+  return last;
+}
+
+function authHit(line) {
+  let last = lastMatch(line, FROM_PORT);
+  if (last) {
+    let head = FAILED_HEAD.exec(line);
+    if (head && head.index + head[0].length <= last.index) return { kind: "failed", addr: last[1] };
+    head = ACCEPTED_HEAD.exec(line);
+    if (head && head.index + head[0].length <= last.index) return { kind: "accepted", addr: last[1] };
+  }
+  last = lastMatch(line, FROM_ADDR);
+  if (last) {
+    const head = INVALID_HEAD.exec(line);
+    if (head && head.index + head[0].length <= last.index) return { kind: "invalid", addr: last[1] };
+  }
+  last = lastMatch(line, RHOST);
+  if (last) {
+    const head = PAM_HEAD.exec(line);
+    if (head && head.index + head[0].length <= last.index) return { kind: "pam", addr: last[1] };
+  }
+  return null;
+}
+
 export function readSshLog(text) {
   const good = [], tries = new Map();
   let recognised = false;
   rows(text).forEach((raw) => {
-    const line = raw.trim().slice(0, 4000);
+    const line = raw.trim();
     if (/\bsshd(?:-\w+)?\[\d+\]:|-- No entries --/.test(line)) recognised = true;
-    const repeat = /message repeated (\d+) times: \[/.exec(line);
-    const times = repeat ? Number(repeat[1]) : 1;
-    const failed = /\bFailed \S+ for .*\bfrom (\S+) port \d+/i.exec(line);
-    const accepted = !failed && /\bAccepted \S+ for .*\bfrom (\S+) port \d+/i.exec(line);
-    // The same try can also log an "Invalid user" line and a PAM line, so those only count
-    // when that connection has no "Failed" line of its own.
-    const hint = !failed && !accepted && (/\bInvalid user .*\bfrom (\S+)/i.exec(line) || /\(sshd:auth\): authentication failure;.*\brhost=(\S+)/i.exec(line));
-    const m = failed || accepted || hint;
-    if (!m) return;
+    const hit = authHit(line);
+    if (!hit) return;
+    const prefix = SSH_PREFIX.exec(line);
+    const repeat = REPEATED_MSG.exec(line.slice(prefix ? prefix[0].length : 0));
+    const times = repeat ? Math.min(Number(repeat[1]), MAX_REPEAT) : 1;
     recognised = true;
-    const from = m[1].replace(/:+$/, "");
+    const from = hit.addr.replace(/:+$/, "");
+    const accepted = hit.kind === "accepted", failed = hit.kind === "failed";
     if (accepted) { for (let i = 0; i < times; i++) good.push(from); return; }
     const pid = /\bsshd(?:-\w+)?\[(\d+)\]/.exec(line);
     const key = `${pid ? pid[1] : ""} ${from}`;
     const t = tries.get(key) || { from, failed: 0, hinted: 0, invalid: 0, pam: 0 };
     if (failed) t.failed += times;
-    else if (/Invalid user/i.test(line)) t.invalid += times;
+    else if (hit.kind === "invalid") t.invalid += times;
     else t.pam += times;
     tries.set(key, t);
   });

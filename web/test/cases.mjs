@@ -91,4 +91,7 @@ export const CASES = [
 ["ports","allowlist multiline toml with quoted values",{ports:SS+"tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:*\nudp UNCONN 0 0 0.0.0.0:53 0.0.0.0:*",allow:'[ports]\nallow = [\n  22,\n  "443/tcp",\n]\n\n[ports.proto]\nudp = ["53"]\n'},"intact"],
 ["ports","ipv6 expanded loopback is local",{ports:SS+"tcp LISTEN 0 128 [0:0:0:0:0:0:0:1]:5432 [::]:*",allow:"22"},"intact"],
 ["ports","ipv6 hex mapped loopback is local",{ports:SS+"tcp LISTEN 0 128 [::ffff:7f00:1]:5432 [::]:*",allow:"22"},"intact"],
+["ssh","long username does not hide failures",{ssh:Array.from({length:12},(_,i)=>`Dec 01 03:12:10 h sshd[${i+1}]: Failed password for invalid user ${"a".repeat(5000)} from 203.0.113.9 port ${1000+i} ssh2`).join("\n")},"broken"],
+["ssh","repeat marker inside username is not repeated",{ssh:"Dec 01 03:12:01 h sshd[1]: Failed password for invalid user message repeated 999 times: [ x from 203.0.113.9 port 1 ssh2"},"scored"],
+["ssh","huge repeat count is bounded",{ssh:"Dec 01 03:12:01 h sshd[1]: message repeated "+"9".repeat(5000)+" times: [ Failed password for root from 203.0.113.9 port 1 ssh2 ]"},"broken"],
 ];
