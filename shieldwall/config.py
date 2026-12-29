@@ -1,6 +1,10 @@
+import re
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
+
+_PORT_DIGITS = re.compile(r"[0-9]+")
+_SIGNED_DIGITS = re.compile(r"[+-]?[0-9]+")
 
 
 def default_config_path() -> Path:
@@ -24,6 +28,27 @@ def load_config(path: str | None = None) -> dict:
     return data
 
 
+def _section(cfg: dict, name: str) -> dict:
+    if not isinstance(cfg, dict):
+        raise ValueError("config must be a table")
+    section = cfg.get(name)
+    if section is None:
+        return {}
+    if not isinstance(section, dict):
+        raise ValueError(f"[{name}] must be a table")
+    return section
+
+
+def _int_value(value: object, name: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be an integer")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and _SIGNED_DIGITS.fullmatch(value.strip()):
+        return int(value.strip())
+    raise ValueError(f"{name} must be an integer")
+
+
 @dataclass
 class Allowlist:
     any_proto: set[int] = field(default_factory=set)
@@ -37,24 +62,30 @@ class Allowlist:
 
 
 def _port_number(value: object) -> int:
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        raise ValueError(f"not a port number: {value!r}") from None
+    if isinstance(value, bool):
+        raise ValueError(f"not a port number: {value!r}")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and _PORT_DIGITS.fullmatch(value.strip()):
+        return int(value.strip())
+    raise ValueError(f"not a port number: {value!r}")
 
 
 def _add_port(allowlist: Allowlist, port: int, proto: str | None) -> None:
     if not 0 <= port <= 65535:
         raise ValueError(f"port out of range: {port}")
-    if proto:
-        if proto.lower() not in ("tcp", "udp"):
+    if proto is not None:
+        norm = proto.strip().lower() if isinstance(proto, str) else ""
+        if norm not in ("tcp", "udp"):
             raise ValueError(f"unknown protocol: {proto}")
-        allowlist.by_proto.setdefault(proto.lower(), set()).add(port)
+        allowlist.by_proto.setdefault(norm, set()).add(port)
     else:
         allowlist.any_proto.add(port)
 
 
 def _parse_allow_item(allowlist: Allowlist, item: object) -> None:
+    if isinstance(item, bool):
+        raise ValueError(f"unsupported allowlist entry: {item!r}")
     if isinstance(item, int):
         _add_port(allowlist, item, None)
         return
@@ -69,30 +100,40 @@ def _parse_allow_item(allowlist: Allowlist, item: object) -> None:
     if isinstance(item, dict):
         port = _port_number(item.get("port"))
         proto = item.get("proto")
-        _add_port(allowlist, port, str(proto).lower() if proto else None)
+        _add_port(allowlist, port, str(proto).strip().lower() if proto is not None else None)
         return
     raise ValueError(f"unsupported allowlist entry: {item!r}")
 
 
 def allowlist_from_config(cfg: dict) -> Allowlist:
-    ports = cfg.get("ports") or {}
+    ports = _section(cfg, "ports")
     allowlist = Allowlist()
-    items = ports.get("allow") or []
-    proto_map = ports.get("proto") or {}
+    items = ports.get("allow")
+    if items is None:
+        items = []
+    if not isinstance(items, (list, tuple)):
+        raise ValueError("ports allow must be a list")
+    proto_map = ports.get("proto")
+    if proto_map is None:
+        proto_map = {}
+    if not isinstance(proto_map, dict):
+        raise ValueError("ports proto must be a table")
     if items or proto_map:
         allowlist.configured = True
     for item in items:
         _parse_allow_item(allowlist, item)
     for proto, values in proto_map.items():
+        if not isinstance(values, (list, tuple)):
+            raise ValueError(f"ports for protocol {proto!r} must be a list")
         for value in values:
             _add_port(allowlist, _port_number(value), str(proto))
     return allowlist
 
 
 def ssh_settings(cfg: dict) -> tuple[int, int]:
-    section = cfg.get("ssh") or {}
-    last_n = int(section.get("last_n", 20))
-    fail_broken = int(section.get("fail_broken", 10))
+    section = _section(cfg, "ssh")
+    last_n = _int_value(section.get("last_n", 20), "ssh last_n")
+    fail_broken = _int_value(section.get("fail_broken", 10), "ssh fail_broken")
     if last_n < 1:
         last_n = 1
     if fail_broken < 1:
@@ -101,13 +142,19 @@ def ssh_settings(cfg: dict) -> tuple[int, int]:
 
 
 def secrets_path(cfg: dict) -> str:
-    section = cfg.get("secrets") or {}
-    path = section.get("path") or "."
-    return str(path)
+    section = _section(cfg, "secrets")
+    path = section.get("path")
+    if path is None or path == "":
+        return "."
+    if not isinstance(path, str):
+        raise ValueError("secrets path must be a string")
+    return path
 
 
 def serve_settings(cfg: dict) -> tuple[str, int]:
-    section = cfg.get("serve") or {}
-    host = str(section.get("host", "127.0.0.1"))
-    port = int(section.get("port", 8787))
+    section = _section(cfg, "serve")
+    host = section.get("host", "127.0.0.1")
+    if not isinstance(host, str):
+        raise ValueError("serve host must be a string")
+    port = _int_value(section.get("port", 8787), "serve port")
     return host, port

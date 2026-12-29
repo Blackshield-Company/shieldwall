@@ -18,6 +18,22 @@ def _ports_plate(runner, config: dict, proc_reader) -> Plate:
     return collect_ports(runner, allowlist, proc_reader=proc_reader)
 
 
+def _ssh_plate(runner, config: dict, log_reader) -> Plate:
+    try:
+        last_n, fail_broken = ssh_settings(config)
+    except (TypeError, ValueError) as exc:
+        return unknown_plate("ssh", f"ssh settings not readable: {exc}", "bad config")
+    return collect_ssh(runner, last_n=last_n, fail_broken=fail_broken, log_reader=log_reader)
+
+
+def _secrets_plate(runner, config: dict, which) -> Plate:
+    try:
+        path = secrets_path(config)
+    except (TypeError, ValueError) as exc:
+        return unknown_plate("secrets", f"secrets settings not readable: {exc}", "bad config")
+    return collect_secrets(runner, path, which=which)
+
+
 def collect_report(
     config: dict | None = None,
     runner=None,
@@ -26,18 +42,17 @@ def collect_report(
     which=None,
     host: str | None = None,
 ) -> Report:
-    config = config or {}
+    config = config if isinstance(config, dict) else {}
     if runner is None:
         from shieldwall.runner import Runner
 
         runner = Runner()
-    last_n, fail_broken = ssh_settings(config)
     plates = [
         collect_firewall(runner),
         _ports_plate(runner, config, proc_reader),
-        collect_ssh(runner, last_n=last_n, fail_broken=fail_broken, log_reader=log_reader),
+        _ssh_plate(runner, config, log_reader),
         collect_updates(runner),
-        collect_secrets(runner, secrets_path(config), which=which),
+        _secrets_plate(runner, config, which),
     ]
     meter = armor_meter([plate.status for plate in plates])
     name = host or socket.gethostname() or "local"

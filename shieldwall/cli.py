@@ -1,5 +1,7 @@
 import argparse
 import json
+import math
+import os
 import sys
 
 from shieldwall import __version__
@@ -28,6 +30,17 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _silence_stdout() -> None:
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        finally:
+            os.close(devnull)
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
 def main(argv=None, runner=None, proc_reader=None, log_reader=None, which=None) -> int:
     parser = build_parser()
     try:
@@ -35,7 +48,7 @@ def main(argv=None, runner=None, proc_reader=None, log_reader=None, which=None) 
     except SystemExit as exc:
         code = exc.code
         return int(code) if isinstance(code, int) else 1
-    if args.timeout <= 0:
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
         print("shieldwall: timeout must be positive", file=sys.stderr)
         return 2
     try:
@@ -47,31 +60,42 @@ def main(argv=None, runner=None, proc_reader=None, log_reader=None, which=None) 
         print(f"shieldwall: config error: {exc}", file=sys.stderr)
         return 2
     if args.secrets_path:
-        config.setdefault("secrets", {})
-        config["secrets"]["path"] = args.secrets_path
+        section = config.get("secrets")
+        if not isinstance(section, dict):
+            section = {}
+            config["secrets"] = section
+        section["path"] = args.secrets_path
     active = runner if runner is not None else Runner(timeout=args.timeout)
     try:
         if args.command == "serve":
-            host, port = serve_settings(config)
+            try:
+                host, port = serve_settings(config)
+            except (TypeError, ValueError) as exc:
+                print(f"shieldwall: {exc}", file=sys.stderr)
+                return 2
             if args.host is not None:
                 host = args.host
             if args.port is not None:
                 port = args.port
-            if not 0 <= port <= 65535:
+            if isinstance(port, bool) or not isinstance(port, int) or not 0 <= port <= 65535:
                 print("shieldwall: port out of range", file=sys.stderr)
                 return 2
             ensure_loopback(host)
-            serve_blocking(
-                host,
-                port,
-                lambda: collect_report(
-                    config,
-                    active,
-                    proc_reader=proc_reader,
-                    log_reader=log_reader,
-                    which=which,
-                ).to_dict(),
-            )
+            try:
+                serve_blocking(
+                    host,
+                    port,
+                    lambda: collect_report(
+                        config,
+                        active,
+                        proc_reader=proc_reader,
+                        log_reader=log_reader,
+                        which=which,
+                    ).to_dict(),
+                )
+            except OSError as exc:
+                print(f"shieldwall: {exc}", file=sys.stderr)
+                return 2
             return 0
         report = collect_report(
             config,
@@ -91,6 +115,7 @@ def main(argv=None, runner=None, proc_reader=None, log_reader=None, which=None) 
     except KeyboardInterrupt:
         return 130
     except BrokenPipeError:
+        _silence_stdout()
         return 0
 
 
