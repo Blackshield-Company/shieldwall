@@ -176,6 +176,60 @@ class SecretTests(unittest.TestCase):
         plate = collect_secrets(runner, path, which=lambda _n: "/usr/bin/secretsweep")
         self.assertEqual(plate.status, "unknown")
 
+    def test_secretsweep_non_list_findings_is_unknown_not_a_crash(self):
+        path = "."
+        argv = secretsweep_argv(path)
+        for payload in (
+            '{"findings": null}',
+            '{"findings": "oops"}',
+            '{"results": 5}',
+            '{"hits": {"a": 1}}',
+            '{"findings": {"path": "a"}}',
+        ):
+            with self.subTest(payload=payload):
+                for code in (0, 1):
+                    runner = FakeRunner(
+                        {tuple(argv): canned(argv, payload, returncode=code)}
+                    )
+                    plate = collect_secrets(
+                        runner, path, which=lambda _n: "/usr/bin/secretsweep"
+                    )
+                    self.assertEqual(plate.status, "unknown", (payload, code))
+                    self.assertIsNotNone(plate.error)
+
+    def test_secretsweep_exit_errors_and_missing_json_never_report_intact(self):
+        path = "."
+        argv = secretsweep_argv(path)
+        cases = (
+            ("", 1, "permission denied"),
+            ("", 1, "scan failed"),
+            ("", 0, "permission denied"),
+            ("[]", 2, "boom"),
+            ('{"findings": [{"path": "a.env", "rule_id": "x"}]}', 3, "boom"),
+            ("[]", 1, ""),
+            ('{"findings": []}', 1, ""),
+        )
+        for stdout, code, stderr in cases:
+            with self.subTest(stdout=stdout, code=code, stderr=stderr):
+                runner = FakeRunner(
+                    {tuple(argv): canned(argv, stdout, stderr=stderr, returncode=code)}
+                )
+                plate = collect_secrets(
+                    runner, path, which=lambda _n: "/usr/bin/secretsweep"
+                )
+                self.assertEqual(plate.status, "unknown")
+                self.assertIsNotNone(plate.error)
+
+    def test_secretsweep_clean_json_is_still_intact(self):
+        path = "."
+        argv = secretsweep_argv(path)
+        for stdout in ("[]", '{"findings": []}', ""):
+            runner = FakeRunner(
+                {tuple(argv): canned(argv, stdout, returncode=0)}
+            )
+            plate = collect_secrets(runner, path, which=lambda _n: "/usr/bin/secretsweep")
+            self.assertEqual(plate.status, "intact", stdout)
+
     def test_argv_keeps_path_as_one_argument(self):
         argv = secretsweep_argv("my path; echo injected")
         self.assertEqual(

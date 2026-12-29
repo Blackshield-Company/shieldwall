@@ -7,6 +7,7 @@ from pathlib import Path
 
 from shieldwall.commands import secretsweep_argv
 from shieldwall.model import Plate, unknown_plate
+from shieldwall.runner import access_denied
 
 SKIP_DIRS = {
     ".git",
@@ -289,6 +290,8 @@ def parse_secretsweep(text: str) -> list[SecretHit]:
         rows = data
     else:
         raise ValueError("secretsweep JSON was not a list or object")
+    if not isinstance(rows, list):
+        raise ValueError("secretsweep findings was not a list")
     hits: list[SecretHit] = []
     for row in rows:
         if not isinstance(row, dict):
@@ -357,25 +360,27 @@ def collect_secrets(runner, path: str = ".", which=None) -> Plate:
             return unknown_plate("secrets", "secretsweep timed out", "secretsweep")
         else:
             text = (result.stdout or "").strip()
-            if text:
-                try:
-                    hits = parse_secretsweep(text)
-                except (json.JSONDecodeError, ValueError):
-                    if result.returncode not in (0, 1):
-                        return unknown_plate(
-                            "secrets",
-                            f"secretsweep exited {result.returncode}",
-                            "secretsweep",
-                        )
-                    return unknown_plate("secrets", "secretsweep JSON unreadable", "secretsweep")
-                return secrets_plate(hits, str(root), "secretsweep")
+            if access_denied(result) and (result.returncode not in (0, 1) or not text):
+                return unknown_plate("secrets", "secretsweep: permission denied", "secretsweep")
             if result.returncode not in (0, 1):
                 return unknown_plate(
                     "secrets",
                     f"secretsweep exited {result.returncode}",
                     "secretsweep",
                 )
-            return secrets_plate([], str(root), "secretsweep")
+            if not text:
+                if result.returncode == 0:
+                    return secrets_plate([], str(root), "secretsweep")
+                return unknown_plate("secrets", "secretsweep gave no JSON output", "secretsweep")
+            try:
+                hits = parse_secretsweep(text)
+            except (json.JSONDecodeError, ValueError, TypeError):
+                return unknown_plate("secrets", "secretsweep JSON unreadable", "secretsweep")
+            if result.returncode == 1 and not hits:
+                return unknown_plate(
+                    "secrets", "secretsweep reported findings but listed none", "secretsweep"
+                )
+            return secrets_plate(hits, str(root), "secretsweep")
     try:
         hits, truncated = scan_tree(root)
     except FileNotFoundError:
