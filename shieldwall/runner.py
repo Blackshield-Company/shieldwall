@@ -1,4 +1,6 @@
+import math
 import os
+import signal
 import subprocess
 from dataclasses import dataclass
 
@@ -36,44 +38,75 @@ def access_denied(result: CommandResult) -> bool:
     return any(marker in low for marker in DENY_MARKERS)
 
 
+def _check_timeout(value: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("timeout must be positive")
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError("timeout must be positive")
+    return value
+
+
+def _kill_group(proc: subprocess.Popen) -> None:
+    if hasattr(os, "killpg"):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+            return
+        except (ProcessLookupError, PermissionError):
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+def _text(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", "replace")
+    return value
+
+
 class Runner:
     def __init__(self, timeout: float = 5.0):
-        if timeout <= 0:
-            raise ValueError("timeout must be positive")
-        self.timeout = timeout
+        self.timeout = _check_timeout(timeout)
 
     def run(self, argv: list[str], timeout: float | None = None) -> CommandResult:
         if not argv or not all(isinstance(part, str) for part in argv):
             raise ValueError("argv must be a non-empty list of strings")
         if any("\x00" in part for part in argv):
             raise ValueError("argv contains NUL")
-        limit = self.timeout if timeout is None else timeout
+        limit = self.timeout if timeout is None else _check_timeout(timeout)
         env = dict(os.environ)
         env["LC_ALL"] = "C"
         env["LANG"] = "C"
         try:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 argv,
                 shell=False,
                 stdin=subprocess.DEVNULL,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=limit,
-                check=False,
                 env=env,
+                start_new_session=True,
             )
         except FileNotFoundError:
             return CommandResult(tuple(argv), None, "", "", not_found=True)
         except PermissionError:
             return CommandResult(tuple(argv), None, "", "permission denied")
-        except subprocess.TimeoutExpired as exc:
-            out = exc.stdout or ""
-            err = exc.stderr or ""
-            if isinstance(out, bytes):
-                out = out.decode("utf-8", "replace")
-            if isinstance(err, bytes):
-                err = err.decode("utf-8", "replace")
-            return CommandResult(tuple(argv), None, out, err, timed_out=True)
-        return CommandResult(tuple(argv), proc.returncode, proc.stdout or "", proc.stderr or "")
+        except OSError as exc:
+            return CommandResult(tuple(argv), 126, "", str(exc) or "exec failed")
+        try:
+            out, err = proc.communicate(timeout=limit)
+        except subprocess.TimeoutExpired:
+            _kill_group(proc)
+            out, err = proc.communicate()
+            return CommandResult(tuple(argv), None, _text(out), _text(err), timed_out=True)
+        except BaseException:
+            _kill_group(proc)
+            proc.communicate()
+            raise
+        return CommandResult(tuple(argv), proc.returncode, _text(out), _text(err))
