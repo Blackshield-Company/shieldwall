@@ -54,6 +54,34 @@ class UpdateParseTests(unittest.TestCase):
         self.assertEqual(parse_checkupdates("", 2), [])
         self.assertIsNone(parse_checkupdates("error\n", 1))
 
+    def test_apt_ignores_notes_and_rejects_unrecognised_output(self):
+        self.assertEqual(
+            parse_apt_upgradable("Listing... Done\nN: [upgradable] note\n"), []
+        )
+        for text in ("", "random tool output\n", "N: note only\n"):
+            with self.subTest(text=text):
+                plate = collect_updates(
+                    FakeRunner({tuple(APT_ARGV): canned(APT_ARGV, text, returncode=0)})
+                )
+                self.assertEqual(plate.status, "unknown")
+                self.assertIsNotNone(plate.error)
+
+    def test_checkupdates_zero_exit_requires_parsed_updates(self):
+        self.assertIsNone(parse_checkupdates(":: Synchronizing package databases...\n", 0))
+        self.assertIsNone(parse_checkupdates("not a package line", 0))
+        self.assertEqual(
+            parse_checkupdates(f"{PAC_PENDING}:: done\n", 0), ["bash"]
+        )
+        for text in ("", ":: Synchronizing package databases...\n", "error text\n"):
+            with self.subTest(text=text):
+                plate = collect_updates(
+                    FakeRunner(
+                        {tuple(CHECKUPDATES_ARGV): canned(CHECKUPDATES_ARGV, text, returncode=0)}
+                    )
+                )
+                self.assertEqual(plate.status, "unknown")
+                self.assertIsNotNone(plate.error)
+
 
 class UpdateCollectTests(unittest.TestCase):
     def test_apt_scored(self):

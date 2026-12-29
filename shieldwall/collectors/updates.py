@@ -5,21 +5,24 @@ from shieldwall.model import Plate, unknown_plate
 from shieldwall.runner import access_denied
 
 _RPM_NAME = re.compile(r"\S+\.(?:x86_64|aarch64|noarch|i[3-6]86|armv7hl|ppc64le|s390x)(?!\S)")
+_PACMAN_UPDATE = re.compile(r"^(\S+)\s+\S+\s+->\s+\S+")
 
 
 def parse_apt_upgradable(text: str) -> list[str]:
     names: list[str] = []
     for raw in text.splitlines():
         line = raw.strip()
-        if not line or line.startswith("Listing") or line.startswith("WARNING"):
-            continue
-        if line.startswith("E:") or line.startswith("W:"):
+        if not line or line.startswith(("Listing", "WARNING", "E:", "W:", "N:")):
             continue
         token = line.split()[0]
-        if "/" not in token and "[upgradable" not in line:
+        if "/" not in token:
             continue
         names.append(token.split("/")[0])
     return names
+
+
+def _looks_like_apt_list(text: str) -> bool:
+    return any(line.strip().startswith("Listing") for line in text.splitlines())
 
 
 def parse_dnf_check_update(text: str, returncode: int | None) -> list[str] | None:
@@ -42,17 +45,17 @@ def parse_dnf_check_update(text: str, returncode: int | None) -> list[str] | Non
 def parse_checkupdates(text: str, returncode: int | None) -> list[str] | None:
     if returncode == 2:
         return []
-    if returncode not in (0, None):
-        return None
-    if returncode is None:
+    if returncode != 0:
         return None
     names: list[str] = []
     for raw in text.splitlines():
         line = raw.strip()
         if not line or line.startswith("::"):
             continue
-        names.append(line.split()[0])
-    return names
+        match = _PACMAN_UPDATE.match(line)
+        if match:
+            names.append(match.group(1))
+    return names or None
 
 
 def updates_plate(backend: str, names: list[str]) -> Plate:
@@ -79,7 +82,10 @@ def collect_updates(runner) -> Plate:
             return unknown_plate("updates", "apt: permission denied", "apt")
         if apt.returncode != 0:
             return unknown_plate("updates", f"apt exited {apt.returncode}", "apt")
-        return updates_plate("apt", parse_apt_upgradable(apt.stdout))
+        names = parse_apt_upgradable(apt.stdout)
+        if not names and not _looks_like_apt_list(apt.stdout):
+            return unknown_plate("updates", "apt output not recognised", "apt")
+        return updates_plate("apt", names)
 
     dnf = runner.run(DNF_ARGV)
     if not dnf.not_found:
