@@ -146,6 +146,39 @@ class FirewallParseTests(unittest.TestCase):
     def test_nft_empty_is_not_a_policy(self):
         self.assertIsNone(parse_nft_ruleset(""))
 
+    def test_nft_comment_characters_inside_quotes_are_kept(self):
+        rules = (
+            'counter packets 5 bytes 9 drop comment "default # drop; all"',
+            'log prefix "fw #1; " drop',
+            'counter drop comment "closing } brace"',
+            'log prefix "in: \\"quoted\\"" counter packets 0 bytes 0 drop',
+        )
+        for rule in rules:
+            with self.subTest(rule=rule):
+                text = NFT_ACCEPT.replace("\t}\n", f"\t\t{rule}\n\t}}\n")
+                info = parse_nft_ruleset(text)
+                self.assertEqual(info["status"], "intact")
+                self.assertEqual(info["policy"], "drop")
+
+    def test_nft_unconditional_accept_with_hash_comment_overrides_drop_policy(self):
+        text = NFT_DROP.replace(
+            "\t}\n\tchain forward",
+            '\t\taccept comment "allow #1"\n\t}\n\tchain forward',
+        )
+        info = parse_nft_ruleset(text)
+        self.assertEqual(info["status"], "scored")
+
+    def test_nft_commented_out_hook_is_not_an_input_chain(self):
+        text = (
+            "table inet filter {\n"
+            "\tchain doc {\n"
+            "\t\t# type filter hook input priority filter; policy drop;\n"
+            "\t\tpolicy accept;\n"
+            "\t}\n"
+            "}\n"
+        )
+        self.assertIsNone(parse_nft_ruleset(text))
+
     def test_firewalld_state_variants(self):
         self.assertEqual(parse_firewalld_state("running\n"), "running")
         self.assertEqual(parse_firewalld_state("not running\n"), "stopped")

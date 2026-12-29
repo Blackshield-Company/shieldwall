@@ -19,8 +19,8 @@ _NFT_BRACE = re.compile(r"[{}]")
 # A rule with no conditions decides for every packet that got that far.
 _NFT_CATCH_ALL = re.compile(
     r"(?:(?:counter(?: packets \d+ bytes \d+)?"
-    r"|log(?: prefix \"[^\"]*\")?(?: level \w+)?(?: flags [\w ,]+)?)\s+){0,3}"
-    r"(accept|drop|reject)(?: with [\w -]+)?(?: comment \"[^\"]*\")?"
+    r'|log(?: prefix "(?:[^"\\]|\\.)*")?(?: level \w+)?(?: flags [\w ,]+)?)\s+)*'
+    r'(accept|drop|reject)(?: with [\w -]+)?(?: comment "(?:[^"\\]|\\.)*")?'
 )
 _UFW_STATUS = re.compile(r"Status:\s*(active|inactive)", re.IGNORECASE)
 _UFW_DEFAULT = re.compile(r"Default:\s*([A-Za-z]+)\s*\(incoming\)", re.IGNORECASE)
@@ -33,6 +33,37 @@ class NftChain:
     table: str
     name: str
     verdict: str
+
+
+def _mask_nft_comments(text: str) -> str:
+    """Blank out # comments and structural punctuation inside quotes, keeping offsets."""
+    chars = list(text)
+    quoted = comment = False
+    i = 0
+    while i < len(chars):
+        ch = text[i]
+        if comment:
+            if ch == "\n":
+                comment = False
+            else:
+                chars[i] = " "
+        elif quoted:
+            if ch == "\\" and i + 1 < len(chars):
+                if text[i + 1] in "{};":
+                    chars[i + 1] = " "
+                i += 2
+                continue
+            if ch == '"':
+                quoted = False
+            elif ch in "{};":
+                chars[i] = " "
+        elif ch == '"':
+            quoted = True
+        elif ch == "#":
+            comment = True
+            chars[i] = " "
+        i += 1
+    return "".join(chars)
 
 
 def _nft_blocks(text: str, opening: re.Pattern) -> list[tuple[re.Match, str]]:
@@ -55,7 +86,7 @@ def _nft_blocks(text: str, opening: re.Pattern) -> list[tuple[re.Match, str]]:
 def _nft_verdict(body: str) -> str:
     """What an input chain does with a packet that no specific rule picked up."""
     for raw in re.split(r"[\n;]", body):
-        rule = _NFT_CATCH_ALL.fullmatch(raw.split("#", 1)[0].strip())
+        rule = _NFT_CATCH_ALL.fullmatch(raw.strip())
         if rule:
             return rule.group(1)
     policy = _NFT_POLICY.search(body)
@@ -63,6 +94,7 @@ def _nft_verdict(body: str) -> str:
 
 
 def nft_input_chains(text: str) -> list[NftChain]:
+    text = _mask_nft_comments(text)
     found: list[NftChain] = []
     for table, body in _nft_blocks(text, _NFT_TABLE):
         family = table.group(1) or "ip"

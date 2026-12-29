@@ -39,9 +39,33 @@ function blocks(text, opening) {
 const chainsIn = (body, family) => blocks(body, /\bchain\s+(\S+)/).map((c) => ({ family, name: c.m[1], body: c.body }));
 
 // What an input chain does with a packet that no specific rule picked up.
-const CATCH_ALL = /^(?:counter(?: packets \d+ bytes \d+)?\s*)?(?:log(?: prefix "[^"]*")?(?: level \w+)?(?: flags [\w ,]+)?\s*)?(accept|drop|reject)(?: with [\w -]+)?(?: comment "[^"]*")?$/;
+const CATCH_ALL = /^(?:(?:counter(?: packets \d+ bytes \d+)?|log(?: prefix "(?:[^"\\]|\\.)*")?(?: level \w+)?(?: flags [\w ,]+)?)\s+)*(accept|drop|reject)(?: with [\w -]+)?(?: comment "(?:[^"\\]|\\.)*")?$/;
 
-export function nftInputChains(text) {
+// Blank out # comments and braces/semicolons inside quotes without shifting offsets.
+function maskNftComments(text) {
+  const chars = text.split("");
+  let quoted = false, comment = false;
+  for (let i = 0; i < chars.length; i++) {
+    const ch = text[i];
+    if (comment) {
+      if (ch === "\n") comment = false;
+      else chars[i] = " ";
+    } else if (quoted) {
+      if (ch === "\\" && i + 1 < chars.length) {
+        if ("{};".includes(text[i + 1])) chars[i + 1] = " ";
+        i++;
+        continue;
+      }
+      if (ch === '"') quoted = false;
+      else if ("{};".includes(ch)) chars[i] = " ";
+    } else if (ch === '"') quoted = true;
+    else if (ch === "#") { comment = true; chars[i] = " "; }
+  }
+  return chars.join("");
+}
+
+export function nftInputChains(input) {
+  const text = maskNftComments(String(input || ""));
   const tables = blocks(text, /\btable\s+(?:(ip6?|inet|arp|bridge|netdev)\s+)?\S+/);
   const chains = tables.length
     ? tables.flatMap((t) => chainsIn(t.body, t.m[1] || "ip"))
@@ -53,7 +77,7 @@ export function nftInputChains(text) {
     const policy = /\bpolicy\s+(accept|drop)\b/.exec(c.body);
     let verdict = policy ? policy[1] : "accept";
     for (const raw of c.body.split(/[\n;]/)) {
-      const m = CATCH_ALL.exec(raw.replace(/#.*$/, "").trim());
+      const m = CATCH_ALL.exec(raw.trim());
       if (m) { verdict = m[1]; break; }
     }
     inputs.push({ family: c.family, name: c.name, verdict });

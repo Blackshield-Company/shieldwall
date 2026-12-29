@@ -77,4 +77,10 @@ export const CASES = [
 ["secrets","code that reads secrets",{secrets:"password = get_password()\ntoken = process.env.API_TOKEN\nssl_private_key: ./server.key\npassword: !vault |"},"intact"],
 ["secrets","compose secrets list",{secrets:"secrets:\n  db_password:\n    file: ./db_password.txt\nservices:\n  db:\n    secrets:\n      - db_password"},"intact"],
 ["secrets","clean",{secrets:"APP_ENV=production\nPORT=8080"},"intact"],
+["firewall","nft drop with hash and semicolon in comment",{firewall:'table inet filter {\n\tchain input {\n\t\ttype filter hook input priority filter; policy accept;\n\t\tcounter packets 5 bytes 9 drop comment "default # drop; all"\n\t}\n}'},"intact"],
+["firewall","nft unconditional accept with hash in comment under drop policy",{firewall:'table inet filter {\n\tchain input {\n\t\ttype filter hook input priority filter; policy drop;\n\t\taccept comment "allow #1"\n\t}\n}'},"scored"],
+["firewall","nft log prefix with hash and semicolon before drop",{firewall:'table inet filter {\n\tchain input {\n\t\ttype filter hook input priority filter; policy accept;\n\t\tlog prefix "fw #1; " drop\n\t}\n}'},"intact"],
+["firewall","nft brace in quoted comment does not close chain early",{firewall:'table inet filter {\n\tchain input {\n\t\ttype filter hook input priority filter; policy accept;\n\t\tcounter drop comment "closing } brace"\n\t}\n}'},"intact"],
+["firewall","nft comment mentioning chain header is not a chain",{firewall:'# type filter hook input chain fake {\ntable inet filter {\n\tchain doc {\n\t\t# type filter hook input priority filter; policy drop;\n\t\tpolicy accept;\n\t}\n}'},"broken"],
+["firewall","nft log before counter before drop",{firewall:'table inet filter {\n\tchain input {\n\t\ttype filter hook input priority filter; policy accept;\n\t\tlog prefix "in: " counter packets 0 bytes 0 drop\n\t}\n}'},"intact"],
 ];
