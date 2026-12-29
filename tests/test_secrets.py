@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -236,6 +237,20 @@ class SecretTests(unittest.TestCase):
             argv,
             ["secretsweep", "scan", "my path; echo injected", "--format", "json"],
         )
+
+    def test_leading_dash_scan_path_is_not_passed_as_option(self):
+        for raw in ("-cache", "--help", "./-data"):
+            argv = secretsweep_argv(raw)
+            self.assertEqual(argv[:2], ["secretsweep", "scan"])
+            self.assertEqual(argv[3:], ["--format", "json"])
+            self.assertFalse(argv[2].startswith("-"), argv)
+            self.assertEqual(os.path.abspath(argv[2]), os.path.abspath(raw))
+
+        expected = secretsweep_argv("-cache")
+        runner = FakeRunner({tuple(expected): canned(expected, "[]", returncode=0)})
+        plate = collect_secrets(runner, "./-cache", which=lambda _n: "/usr/bin/secretsweep")
+        self.assertEqual(plate.status, "intact")
+        self.assertEqual(runner.calls, [tuple(expected)])
 
     def _missing(self, _path):
         raise FileNotFoundError(_path)

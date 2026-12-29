@@ -1,3 +1,5 @@
+import os
+
 NFT_ARGV = ["nft", "list", "ruleset"]
 FIREWALLD_STATE_ARGV = ["firewall-cmd", "--state"]
 FIREWALLD_LIST_ARGV = ["firewall-cmd", "--list-all"]
@@ -21,4 +23,6 @@ def journal_argv(unit: str) -> list[str]:
 def secretsweep_argv(path: str) -> list[str]:
     if not isinstance(path, str) or not path or "\x00" in path:
         raise ValueError("invalid scan path")
+    if path.startswith("-"):
+        path = os.path.abspath(path)
     return ["secretsweep", "scan", path, "--format", "json"]
