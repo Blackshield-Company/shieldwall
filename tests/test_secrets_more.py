@@ -187,6 +187,46 @@ class BuiltinScanTests(unittest.TestCase):
             self.assertEqual(plate.evidence[1:], ["scan truncated", "scanner: builtin"])
             self.assertTrue(plate.evidence[0].endswith(":1 aws-access-key"))
 
+    def test_unreadable_file_is_unknown_when_no_secrets_were_found(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "clean.txt").write_text("nothing sensitive\n", encoding="utf-8")
+            with patch.object(Path, "open", side_effect=PermissionError("denied")):
+                plate = collect_secrets(FakeRunner({}), str(root), which=lambda _n: None)
+            self.assertEqual((plate.status, plate.detail), ("unknown", "unreadable"))
+            self.assertIn("could not read", plate.error or "")
+
+    def test_unreadable_directory_is_unknown_when_no_secrets_were_found(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def fail_to_list(*_args, **kwargs):
+                onerror = kwargs.get("onerror")
+                if onerror is not None:
+                    onerror(PermissionError("denied"))
+                return iter(())
+
+            with patch("shieldwall.collectors.secrets.os.walk", side_effect=fail_to_list):
+                plate = collect_secrets(FakeRunner({}), tmp, which=lambda _n: None)
+            self.assertEqual((plate.status, plate.detail), ("unknown", "unreadable"))
+            self.assertIn("could not read", plate.error or "")
+
+    def test_unreadable_file_does_not_hide_secret_findings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "secret.env").write_text(AWS_A + "\n", encoding="utf-8")
+            (root / "blocked.txt").write_text("clean\n", encoding="utf-8")
+            original_open = Path.open
+
+            def deny_one(path, *args, **kwargs):
+                if path.name == "blocked.txt":
+                    raise PermissionError("denied")
+                return original_open(path, *args, **kwargs)
+
+            with patch.object(Path, "open", new=deny_one):
+                plate = collect_secrets(FakeRunner({}), str(root), which=lambda _n: None)
+            self.assertEqual(plate.status, "broken")
+            self.assertIn("secret.env:1 aws-access-key", plate.evidence)
+            self.assertIn("could not read", "\n".join(plate.evidence))
+
     def test_scan_tree_permission_and_oserror_mapped_by_collect(self):
         with patch("shieldwall.collectors.secrets.scan_tree", side_effect=PermissionError()):
             p = collect_secrets(FakeRunner({}), "target-dir", which=lambda _n: None)

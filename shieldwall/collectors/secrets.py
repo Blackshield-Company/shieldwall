@@ -225,7 +225,9 @@ def scan_file(path: Path, root: Path) -> list[SecretHit]:
     try:
         size = path.stat().st_size
     except OSError:
-        return []
+        if path.is_symlink():
+            return []
+        raise
     if size > MAX_BYTES or path.suffix.lower() in SKIP_EXT:
         return []
     try:
@@ -235,7 +237,9 @@ def scan_file(path: Path, root: Path) -> list[SecretHit]:
                 return []
             rest = handle.read(MAX_BYTES)
     except OSError:
-        return []
+        if path.is_symlink():
+            return []
+        raise
     text = (sample + rest).decode("utf-8", "replace")
     rel = os.path.relpath(path, root).replace("\\", "/")
     hits: list[SecretHit] = []
@@ -250,16 +254,27 @@ def scan_file(path: Path, root: Path) -> list[SecretHit]:
     return hits
 
 
-def scan_tree(root: Path) -> tuple[list[SecretHit], bool]:
+def scan_tree(
+    root: Path, unreadable: list[OSError] | None = None
+) -> tuple[list[SecretHit], bool]:
+    def record_error(exc: OSError) -> None:
+        if unreadable is None:
+            raise exc
+        unreadable.append(exc)
+
     if not root.exists():
         raise FileNotFoundError(str(root))
     if root.is_file():
-        return scan_file(root, root.parent), False
+        try:
+            return scan_file(root, root.parent), False
+        except OSError as exc:
+            record_error(exc)
+            return [], False
     patterns = load_ignore(root)
     hits: list[SecretHit] = []
     scanned = 0
     truncated = False
-    for dirpath, dirnames, filenames in os.walk(root):
+    for dirpath, dirnames, filenames in os.walk(root, onerror=record_error):
         rel_dir = os.path.relpath(dirpath, root).replace("\\", "/")
         if rel_dir == ".":
             rel_dir = ""
@@ -278,7 +293,10 @@ def scan_tree(root: Path) -> tuple[list[SecretHit], bool]:
             if scanned > MAX_FILES:
                 truncated = True
                 return hits, truncated
-            hits.extend(scan_file(Path(dirpath) / name, root))
+            try:
+                hits.extend(scan_file(Path(dirpath) / name, root))
+            except OSError as exc:
+                record_error(exc)
     return hits, truncated
 
 
@@ -317,8 +335,18 @@ def parse_secretsweep(text: str) -> list[SecretHit]:
     return hits
 
 
-def secrets_plate(hits: list[SecretHit], root: str, source: str, truncated: bool = False) -> Plate:
+def secrets_plate(
+    hits: list[SecretHit],
+    root: str,
+    source: str,
+    truncated: bool = False,
+    unreadable: bool = False,
+) -> Plate:
     count = len(hits)
+    if unreadable and count == 0:
+        return unknown_plate(
+            "secrets", "scan could not read some files or directories", "unreadable"
+        )
     if truncated and count == 0:
         return unknown_plate("secrets", "scan truncated before completion", "truncated")
     status = "intact" if count == 0 else "broken"
@@ -334,6 +362,8 @@ def secrets_plate(hits: list[SecretHit], root: str, source: str, truncated: bool
         evidence.append(f"no hits in {root}")
     if truncated:
         evidence.append("scan truncated")
+    if unreadable:
+        evidence.append("scan could not read some files or directories")
     evidence.append(f"scanner: {source}")
     label = Path(root).name or str(root)
     return Plate(
@@ -381,12 +411,15 @@ def collect_secrets(runner, path: str = ".", which=None) -> Plate:
                     "secrets", "secretsweep reported findings but listed none", "secretsweep"
                 )
             return secrets_plate(hits, str(root), "secretsweep")
+    unreadable: list[OSError] = []
     try:
-        hits, truncated = scan_tree(root)
+        hits, truncated = scan_tree(root, unreadable)
     except FileNotFoundError:
         return unknown_plate("secrets", f"scan path not found: {path}", "no path")
     except PermissionError:
         return unknown_plate("secrets", f"permission denied: {path}", "unreadable")
     except OSError as exc:
         return unknown_plate("secrets", str(exc), "unreadable")
-    return secrets_plate(hits, str(root), "builtin", truncated=truncated)
+    return secrets_plate(
+        hits, str(root), "builtin", truncated=truncated, unreadable=bool(unreadable)
+    )
