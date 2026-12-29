@@ -146,7 +146,9 @@ def load_ignore(root: Path) -> list[str]:
 
 
 def path_ignored(rel: str, patterns: list[str]) -> bool:
-    rel = rel.replace("\\", "/").lstrip("./")
+    rel = rel.replace("\\", "/")
+    while rel.startswith("./"):
+        rel = rel[2:]
     base = rel.rsplit("/", 1)[-1]
     if not rel or rel == ".shieldwallignore" or base == ".shieldwallignore":
         return True

@@ -133,6 +133,22 @@ class BuiltinScanTests(unittest.TestCase):
         self.assertTrue(path_ignored("sub/cache", ["cache/"]))
         self.assertFalse(path_ignored("cache.log", ["cache/"]))
 
+    def test_root_dotfiles_keep_their_leading_dot(self):
+        self.assertTrue(path_ignored(".env", [".env"]))
+        self.assertTrue(path_ignored("./.env", [".env"]))
+        self.assertTrue(path_ignored("././.env", [".env"]))
+        self.assertTrue(path_ignored(".shieldwallignore", []))
+        self.assertFalse(path_ignored(".env", []))
+        self.assertTrue(path_ignored("./build/a.txt", ["build"]))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".shieldwallignore").write_text(".env\n", encoding="utf-8")
+            (root / ".env").write_text(AWS_A + "\n", encoding="utf-8")
+            hits, truncated = scan_tree(root)
+            self.assertFalse(truncated)
+            self.assertEqual(hits, [])
+
     def test_scan_tree_prunes_nested_skip_and_ignore_dirs(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
