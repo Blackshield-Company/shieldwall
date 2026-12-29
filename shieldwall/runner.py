@@ -67,6 +67,46 @@ def _text(value) -> str:
     return value
 
 
+def _stream_text(chunks: list[bytes] | None, stream, fallback) -> str:
+    if chunks is None:
+        return _text(fallback)
+    data = b"".join(chunks)
+    encoding = getattr(stream, "encoding", None) or "utf-8"
+    errors = getattr(stream, "errors", None) or "replace"
+    text = data.decode(encoding, errors)
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _drain_after_kill(proc: subprocess.Popen, limit: float, exc: subprocess.TimeoutExpired | None = None) -> tuple[str, str]:
+    grace = max(min(limit, 1.0), 0.1)
+    try:
+        out, err = proc.communicate(timeout=grace)
+        return _text(out), _text(err)
+    except subprocess.TimeoutExpired:
+        buffers = getattr(proc, "_fileobj2output", None) or {}
+        out = _stream_text(
+            buffers.get(proc.stdout) if proc.stdout is not None else None,
+            proc.stdout,
+            exc.output if exc is not None else "",
+        )
+        err = _stream_text(
+            buffers.get(proc.stderr) if proc.stderr is not None else None,
+            proc.stderr,
+            exc.stderr if exc is not None else "",
+        )
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        try:
+            proc.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            pass
+        return out, err
+
+
 class Runner:
     def __init__(self, timeout: float = 5.0):
         self.timeout = _check_timeout(timeout)
@@ -101,12 +141,12 @@ class Runner:
             return CommandResult(tuple(argv), 126, "", str(exc) or "exec failed")
         try:
             out, err = proc.communicate(timeout=limit)
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
             _kill_group(proc)
-            out, err = proc.communicate()
-            return CommandResult(tuple(argv), None, _text(out), _text(err), timed_out=True)
+            out, err = _drain_after_kill(proc, limit, exc)
+            return CommandResult(tuple(argv), None, out, err, timed_out=True)
         except BaseException:
             _kill_group(proc)
-            proc.communicate()
+            _drain_after_kill(proc, 1.0)
             raise
         return CommandResult(tuple(argv), proc.returncode, _text(out), _text(err))

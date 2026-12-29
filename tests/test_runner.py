@@ -1,3 +1,6 @@
+import os
+import signal
+import sys
 import tempfile
 import time
 import unittest
@@ -62,6 +65,37 @@ class RunnerTests(unittest.TestCase):
         result = Runner(timeout=0.4).run(["python3", "-c", code])
         self.assertTrue(result.timed_out)
         self.assertIn("partial", result.stdout)
+
+    def test_timeout_does_not_hang_on_grandchild_holding_pipes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = Path(tmp) / "grandchild.pid"
+            child_code = (
+                "import os, subprocess, sys, time\n"
+                "kw = {'start_new_session': True} if hasattr(os, 'setsid') else {}\n"
+                f"gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(4)'], "
+                f"stdout=sys.stdout, stderr=sys.stderr, **kw)\n"
+                f"with open({str(pid_file)!r}, 'w', encoding='utf-8') as fh:\n"
+                "    fh.write(str(gc.pid))\n"
+                "print('before-timeout', flush=True)\n"
+                "time.sleep(10)\n"
+            )
+            started = time.monotonic()
+            try:
+                result = Runner(timeout=0.8).run([sys.executable, "-c", child_code])
+                elapsed = time.monotonic() - started
+            finally:
+                try:
+                    pid = int(pid_file.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    pid = None
+                if pid is not None:
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                    except OSError:
+                        pass
+            self.assertTrue(result.timed_out)
+            self.assertLess(elapsed, 3.0)
+            self.assertIn("before-timeout", result.stdout)
 
     def test_exec_format_error_does_not_raise(self):
         with tempfile.TemporaryDirectory() as tmp:
