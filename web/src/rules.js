@@ -141,27 +141,69 @@ export function parseAllowlist(text) {
   const allow = { any: new Set(), tcp: new Set(), udp: new Set(), size: 0 };
   const add = (raw, proto) => {
     const port = /^\d{1,5}$/.test(raw) ? Number(raw) : NaN;
-    if (!(port <= 65535) || (proto && proto !== "tcp" && proto !== "udp")) throw new Error(proto ? `${raw}/${proto}` : raw);
+    if (!(port <= 65535) || (proto !== undefined && proto !== "tcp" && proto !== "udp")) {
+      throw new Error(proto !== undefined ? `${raw}/${proto}` : String(raw));
+    }
     allow[proto || "any"].add(port);
     allow.size++;
   };
-  const src = String(text || "").replace(/#.*$/gm, "");
-  if (/=\s*\[/.test(src)) { // the [ports] section of a config.toml
-    const list = /\ballow\s*=\s*\[([\s\S]*?)\]/.exec(src);
-    for (const item of (list && list[1].match(/\{[^}]*\}|[^,\s]+/g)) || []) {
-      const port = /\bport\s*=\s*(\d+)/.exec(item), proto = /\bproto\s*=\s*["'](\w+)/.exec(item);
-      if (port) add(port[1], proto && proto[1].toLowerCase());
-      else { const [p, k] = item.replace(/["']/g, "").split("/"); add(p, k && k.toLowerCase()); }
+  const unquote = (s) => {
+    const t = String(s).trim();
+    if (t.startsWith('"') || t.startsWith("'")) {
+      const q = t[0];
+      if (t.length < 2 || !t.endsWith(q)) throw new Error(t);
+      const inner = t.slice(1, -1);
+      if (inner.includes('"') || inner.includes("'")) throw new Error(t);
+      return inner;
     }
-    for (const m of src.matchAll(/^\s*(tcp|udp)\s*=\s*\[([^\]]*)\]/gim)) {
-      for (const p of m[2].split(/[\s,]+/)) if (p) add(p.replace(/["']/g, ""), m[1].toLowerCase());
+    if (t.includes('"') || t.includes("'")) throw new Error(t);
+    return t;
+  };
+  const addSpec = (spec, plain) => {
+    const clean = unquote(spec), parts = clean.split("/");
+    if (parts.length > 2) throw new Error(clean);
+    const port = plain ? parts[0].replace(/^:/, "") : parts[0];
+    add(port, parts.length === 2 ? parts[1].trim().toLowerCase() : undefined);
+  };
+  const src = String(text || "").replace(/#.*$/gm, "");
+  if (/=\s*\[/.test(src) || /^\s*\[ports(?:\.proto)?\]\s*$/m.test(src)) { // TOML config
+    const bodies = new Map();
+    let name = null;
+    for (const line of src.split(/\r?\n/)) {
+      if (/^\s*\[\[/.test(line)) throw new Error(line.trim());
+      const h = /^\s*\[([^\]]+)\]\s*$/.exec(line);
+      if (h) {
+        name = h[1].split(".").map((s) => s.trim().replace(/^(['"])(.*)\1$/, "$2")).join(".");
+        if (!bodies.has(name)) bodies.set(name, []);
+        continue;
+      }
+      if (name !== null) bodies.get(name).push(line);
+    }
+    const portsBody = (bodies.get("ports") || []).join("\n");
+    const allowMatches = [...portsBody.matchAll(/^[\t ]*allow[\t ]*=[\t ]*\[([^\]]*)\]/gm)];
+    if ((portsBody.match(/^[\t ]*allow[\t ]*=/gm) || []).length !== allowMatches.length) throw new Error("allow");
+    for (const m of allowMatches) {
+      for (const item of m[1].match(/\{[^{}]*\}|"(?:[^"\\]|\\.)*"|'[^']*'|[^,\s]+/g) || []) {
+        if (item.startsWith("{")) {
+          const port = /(?:^|[\s,{])port[\t ]*=[\t ]*("[^"]*"|'[^']*'|[^,\s}]+)/.exec(item);
+          const proto = /(?:^|[\s,{])proto[\t ]*=[\t ]*("[^"]*"|'[^']*'|[^,\s}]+)/.exec(item);
+          if (!port) throw new Error(item);
+          add(unquote(port[1]), proto ? unquote(proto[1]).toLowerCase() : undefined);
+        } else addSpec(item, false);
+      }
+    }
+    const protoBody = (bodies.get("ports.proto") || []).join("\n");
+    const protoEntries = [...protoBody.matchAll(/^[\t ]*([A-Za-z0-9_-]+)[\t ]*=[\t ]*\[([^\]]*)\]/gm)];
+    if ((protoBody.match(/^[\t ]*[A-Za-z0-9_-]+[\t ]*=/gm) || []).length !== protoEntries.length) throw new Error("ports proto");
+    for (const m of protoEntries) {
+      const proto = m[1].toLowerCase();
+      for (const p of m[2].split(/[\s,]+/)) if (p) add(unquote(p), proto);
     }
     return allow;
   }
   for (const item of src.split(/[\s,;]+/)) {
     if (!item) continue;
-    const [p, proto] = item.replace(/["']/g, "").split("/");
-    add(p.replace(/^:/, ""), proto && proto.toLowerCase());
+    addSpec(item, true);
   }
   return allow;
 }
@@ -172,9 +214,45 @@ function splitAddress(local) {
   return { host: (m[1] ?? m[2]).split("%")[0], port: Number(m[3]) };
 }
 
+function ipv6Groups(h) {
+  if (!h.includes(":")) return null;
+  const halves = h.split("::");
+  if (halves.length > 2) return null;
+  const parsePart = (s) => {
+    if (!s) return [];
+    const out = [], parts = s.split(":");
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i];
+      if (p.includes(".")) {
+        if (i !== parts.length - 1 || !/^(?:\d{1,3}\.){3}\d{1,3}$/.test(p)) return null;
+        const o = p.split(".").map(Number);
+        if (o.some((n, k) => n > 255 || !/^(0|[1-9]\d{0,2})$/.test(p.split(".")[k]))) return null;
+        out.push((o[0] << 8) | o[1], (o[2] << 8) | o[3]);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(p)) return null;
+        out.push(parseInt(p, 16));
+      }
+    }
+    return out;
+  };
+  const head = parsePart(halves[0]), tail = halves.length === 2 ? parsePart(halves[1]) : [];
+  if (!head || !tail) return null;
+  const missing = 8 - head.length - tail.length;
+  if (halves.length === 1 ? missing !== 0 : missing < 1) return null;
+  return [...head, ...Array(missing).fill(0), ...tail];
+}
+
 export function isLocal(host) {
-  const h = host.toLowerCase().replace(/^::ffff:/, "");
-  return h === "::1" || h === "localhost" || /^127\./.test(h);
+  const h = String(host || "").trim().toLowerCase();
+  if (h === "localhost") return true;
+  const g = ipv6Groups(h);
+  if (g) {
+    if (g.slice(0, 7).every((n) => n === 0) && g[7] === 1) return true;
+    return g.slice(0, 5).every((n) => n === 0) && g[5] === 0xffff && (g[6] >> 8) === 127;
+  }
+  const o = h.split(".");
+  if (o.length !== 4 || !o.every((s) => /^(0|[1-9]\d{0,2})$/.test(s) && Number(s) <= 255)) return false;
+  return Number(o[0]) === 127;
 }
 
 export function parseSs(text) {

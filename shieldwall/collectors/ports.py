@@ -68,7 +68,7 @@ def is_local(host: str) -> bool:
     try:
         address = ipaddress.ip_address(host)
     except ValueError:
-        return host == "localhost"
+        return host.lower() == "localhost"
     mapped = getattr(address, "ipv4_mapped", None)
     return (mapped or address).is_loopback
 
@@ -122,31 +122,38 @@ def decode_proc_ip(hexip: str) -> str:
     raise ValueError(f"bad proc address: {hexip}")
 
 
-def parse_proc_net(text: str, kind: str) -> list[Listener]:
+def _read_proc_net(text: str, kind: str) -> tuple[list[Listener], int]:
     base = "tcp" if kind.startswith("tcp") else "udp"
+    want_state = 0x0A if base == "tcp" else 0x07
     found: list[Listener] = []
+    unread = 0
     for raw in text.splitlines():
         line = raw.strip()
-        if not line or line.lower().startswith("sl"):
+        if not line:
             continue
         parts = line.split()
-        if len(parts) < 4 or ":" not in parts[1]:
+        if parts[0] == "sl":
+            continue  # column header
+        if len(parts) < 4 or ":" not in parts[1] or not re.fullmatch(r"[0-9A-Fa-f]{2}", parts[3]):
+            unread += 1
             continue
-        local, state = parts[1], parts[3].upper()
-        if base == "tcp" and state != "0A":
-            continue
-        if base == "udp" and state != "07":
+        if int(parts[3], 16) != want_state:
             continue
         try:
-            ip_hex, port_hex = local.split(":")
+            ip_hex, port_hex = parts[1].split(":")
+            if not re.fullmatch(r"[0-9A-Fa-f]{1,4}", port_hex):
+                raise ValueError(f"bad proc port: {port_hex}")
             host = decode_proc_ip(ip_hex)
             port = int(port_hex, 16)
         except ValueError:
-            continue
-        if not 0 <= port <= 65535:
+            unread += 1
             continue
         found.append(Listener(proto=base, port=port, bind=host, process=""))
-    return found
+    return found, unread
+
+
+def parse_proc_net(text: str, kind: str) -> list[Listener]:
+    return _read_proc_net(text, kind)[0]
 
 
 def read_proc_files() -> dict[str, str | None]:
@@ -255,11 +262,14 @@ def collect_ports(runner, allowlist: Allowlist | None = None, proc_reader=None) 
         return unknown_plate("ports", ss_error or "ss missing and /proc/net unreadable", "no sockets")
     listeners: list[Listener] = []
     any_text = False
+    unread = 0
     for name, text in files.items():
         if not text:
             continue
         any_text = True
-        listeners.extend(parse_proc_net(text, name))
+        rows, bad = _read_proc_net(text, name)
+        listeners.extend(rows)
+        unread += bad
     if not any_text:
         return unknown_plate("ports", ss_error or "/proc/net unreadable", "no sockets")
-    return plate_from_listeners(listeners, allowlist, "proc")
+    return plate_from_listeners(listeners, allowlist, "proc", unread)

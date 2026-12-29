@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { AREAS, buildReport, score } from "../src/rules.js";
+import { AREAS, buildReport, isLocal, parseAllowlist, score } from "../src/rules.js";
 import { SAMPLE } from "../src/sample.js";
 import { CASES } from "./cases.mjs";
 
@@ -15,6 +15,25 @@ test("score", () => {
   assert.equal(score(["intact", "intact", "intact", "intact", "intact"]), 100);
   assert.equal(score(["intact", "scored", "broken", "unknown", "intact"]), 50);
   assert.equal(buildReport(SAMPLE).score, 30);
+});
+
+test("isLocal matches loopback forms", () => {
+  for (const h of ["127.0.0.1", "127.255.0.1", "localhost", "::1", "0:0:0:0:0:0:0:1", "::ffff:127.0.0.1", "::ffff:7f00:1", "::FFFF:7F00:1"]) {
+    assert.equal(isLocal(h), true, h);
+  }
+  for (const h of ["0.0.0.0", "::", "*", "172.17.0.1", "fe80::1", "::ffff:172.17.0.1", "127.1", "127.0.0.999"]) {
+    assert.equal(isLocal(h), false, h);
+  }
+});
+
+test("parseAllowlist rejects malformed proto and quoted junk", () => {
+  for (const bad of ["22/", "22/tcp/extra", '2"2', '"22', "0.0.0.0/udp"]) {
+    assert.throws(() => parseAllowlist(bad), undefined, bad);
+  }
+  const a = parseAllowlist('  "22/tcp" , 53/udp ');
+  assert.equal(a.tcp.has(22), true);
+  assert.equal(a.udp.has(53), true);
+  assert.equal(a.any.size, 0);
 });
 
 test("nothing pasted is never a pass", () => {

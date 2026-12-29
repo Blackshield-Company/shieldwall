@@ -83,4 +83,12 @@ export const CASES = [
 ["firewall","nft brace in quoted comment does not close chain early",{firewall:'table inet filter {\n\tchain input {\n\t\ttype filter hook input priority filter; policy accept;\n\t\tcounter drop comment "closing } brace"\n\t}\n}'},"intact"],
 ["firewall","nft comment mentioning chain header is not a chain",{firewall:'# type filter hook input chain fake {\ntable inet filter {\n\tchain doc {\n\t\t# type filter hook input priority filter; policy drop;\n\t\tpolicy accept;\n\t}\n}'},"broken"],
 ["firewall","nft log before counter before drop",{firewall:'table inet filter {\n\tchain input {\n\t\ttype filter hook input priority filter; policy accept;\n\t\tlog prefix "in: " counter packets 0 bytes 0 drop\n\t}\n}'},"intact"],
+["ports","allowlist trailing slash in proto",{ports:SS+"tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:*",allow:"22/"},"unknown"],
+["ports","allowlist two slashes in proto",{ports:SS+"tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:*",allow:"22/tcp/extra"},"unknown"],
+["ports","allowlist ignores allow key outside ports section",{ports:SS+"tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:*",allow:"[other]\nallow = [22]\n\n[ports]\nallow = [443]\n"},"broken"],
+["ports","allowlist root allow key without ports section",{ports:SS+"tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:*",allow:"allow = [22]\n"},"broken"],
+["ports","allowlist unknown protocol key in ports proto",{ports:SS+"tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:*",allow:"[ports.proto]\nsctp = [22]\n"},"unknown"],
+["ports","allowlist multiline toml with quoted values",{ports:SS+"tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:*\nudp UNCONN 0 0 0.0.0.0:53 0.0.0.0:*",allow:'[ports]\nallow = [\n  22,\n  "443/tcp",\n]\n\n[ports.proto]\nudp = ["53"]\n'},"intact"],
+["ports","ipv6 expanded loopback is local",{ports:SS+"tcp LISTEN 0 128 [0:0:0:0:0:0:0:1]:5432 [::]:*",allow:"22"},"intact"],
+["ports","ipv6 hex mapped loopback is local",{ports:SS+"tcp LISTEN 0 128 [::ffff:7f00:1]:5432 [::]:*",allow:"22"},"intact"],
 ];

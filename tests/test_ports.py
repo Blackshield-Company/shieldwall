@@ -108,10 +108,52 @@ class PortParseTests(unittest.TestCase):
         self.assertEqual(table.listeners, [])
 
     def test_local_addresses(self):
-        for host in ("127.0.0.1", "127.0.0.53", "::1", "::ffff:127.0.0.1", "::ffff:7f00:1"):
+        for host in (
+            "127.0.0.1",
+            "127.0.0.53",
+            "::1",
+            "0:0:0:0:0:0:0:1",
+            "::ffff:127.0.0.1",
+            "::ffff:7f00:1",
+            "localhost",
+            "LOCALHOST",
+        ):
             self.assertTrue(is_local(host), host)
-        for host in ("0.0.0.0", "*", "::", "172.17.0.1", "fe80::1"):
+        for host in ("0.0.0.0", "*", "::", "172.17.0.1", "fe80::1", "127.1"):
             self.assertFalse(is_local(host), host)
+
+    def test_proc_garbage_is_unknown_not_an_empty_pass(self):
+        for text in (
+            "garbage output that is not proc\n",
+            "sl local_address rem_address st\n0: ZZZZZZZZ:0016 00000000:0000 0A\n",
+            "0: 00000000:10000 00000000:0000 0A\n",
+            "0: 00000000:0016 00000000:0000 ZZ\n",
+            "malformed row without columns\n",
+        ):
+            with self.subTest(text=text):
+                plate = collect_ports(
+                    FakeRunner({}),
+                    Allowlist(configured=True),
+                    proc_reader=lambda: {"tcp": text},
+                )
+                self.assertEqual(plate.status, "unknown")
+                self.assertIsNotNone(plate.error)
+
+    def test_proc_valid_header_and_non_listen_states_have_no_unread(self):
+        header = "  sl  local_address rem_address   st tx_queue rx_queue\n"
+        allow = allowlist_from_config({"ports": {"allow": [22]}})
+        empty = collect_ports(
+            FakeRunner({}),
+            allow,
+            proc_reader=lambda: {"tcp": header},
+        )
+        self.assertEqual(empty.status, "intact")
+        full = collect_ports(
+            FakeRunner({}),
+            allow,
+            proc_reader=lambda: {"tcp": PROC_TCP},
+        )
+        self.assertNotEqual(full.status, "unknown")
 
 
 class PortAllowlistTests(unittest.TestCase):
